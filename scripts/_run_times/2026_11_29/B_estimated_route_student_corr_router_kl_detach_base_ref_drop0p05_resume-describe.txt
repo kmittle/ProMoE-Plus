@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_drop0p05_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_drop0p05.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 与路由对比学习）；直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_no_ref_drop（estimated teacher、KL detach-base、无随机参考丢弃）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 原实验续训 / Same-run resume。11 月 29 日用 4 卡续跑，记录的训练完成步数为 500,000。需要续训时，从 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_drop0p05/checkpoints/ 选择 300K 至 500K 内步数最高的非空 checkpoint 并锁定加载。latent 默认沿用 /mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz。
+2. 估计 teacher 与全零参考丢弃 / Estimated teacher with zero-reference dropout。保留 estimated teacher 和 KL detach-base。学生以 0.05 的概率使用全零参考，并保留当前 t=1000 置零。teacher 继续读取未掩码的 conditional 估计。
+3. 阶段 / Stages。沿用已保存的 300K 评估，记录的 CFG 1.0 和 1.5 FID 分别为 25.18 和 7.74。入口复核两档 FID 分别严格低于 30.86 和 9.73。若原目录已有 ckpt_step_500000.pth，则跳过训练并补齐 500K 采样与评估。评估使用 CFG 融合参考、250 步采样，CFG 1.0 和 1.5 各采 50K 张。
