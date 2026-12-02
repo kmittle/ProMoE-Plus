@@ -13,7 +13,7 @@ from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 import argparse
 import yaml
 import colorlog
-from train import model_dict as _base_model_dict
+from train import CORR_ROUTER_MODELS, model_dict as _base_model_dict
 from train_with_repa import model_dict as _repa_model_dict
 from train_with_MoS_repa import model_dict as _mos_repa_model_dict
 from train_with_mae import model_dict as _mae_model_dict
@@ -210,9 +210,11 @@ def resolve_sampling_checkpoints(cfg):
 def sampling_folder_name(cfg, guide_scale):
     name = (f"img{cfg.image_size}_cfg{guide_scale}_seed{cfg.global_seed}_"
             f"FID{int(cfg.num_fid_samples / 1000)}K_bs{cfg.sample_batch_size}_ema")
-    if (getattr(cfg, 'corr_reference_velocity', 'conditional') == 'cfg'
-            and not getattr(cfg, 'corr_reference_separate_output', False)):
-        name += '_corr_ref_cfg'
+    if not getattr(cfg, 'corr_reference_separate_output', False):
+        if getattr(cfg, 'corr_reference_velocity', 'conditional') == 'cfg':
+            name += '_corr_ref_cfg'
+        if getattr(cfg, 'corr_skip_first_step_corrector', False):
+            name += '_skip_step0'
     return name
 
 
@@ -268,6 +270,7 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
     corr_router models (``uses_corr_reference``) route the cond pass of every step after the
     first with the previous step's clean-latent estimate. ``corr_reference_velocity``
     chooses the conditional velocity (default) or the CFG-fused sampling velocity.
+    Previous-mode sampling can opt into base routing for the first conditional pass.
     A model configured with reference_mode=current instead makes a fresh
     preliminary prediction and CFG-fused reference at the current x,t. This
     takes two cond predictions per step; the uncond prediction is reused.
@@ -281,6 +284,13 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
         raise ValueError('corr_reference_velocity=cfg requires a correction-router model')
     module = getattr(model_val, 'module', model_val)
     reference_mode = getattr(module, 'reference_mode', 'previous')
+    skip_first_step = getattr(cfg, 'corr_skip_first_step_corrector', False)
+    if not isinstance(skip_first_step, bool):
+        raise ValueError('corr_skip_first_step_corrector must be a boolean')
+    if skip_first_step and (not uses_corr_reference or reference_mode != 'previous'):
+        raise ValueError(
+            "corr_skip_first_step_corrector requires a correction-router model with reference_mode='previous'"
+        )
     current_reference = uses_corr_reference and reference_mode in CURRENT_REFERENCE_MODES
     if current_reference and reference_velocity != 'cfg':
         raise ValueError('current reference sampling requires corr_reference_velocity=cfg')
@@ -319,7 +329,10 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
                 seed_reference = corr_router_sampling_reference(latents, preliminary, sample_scheduler.sigmas[i_t])
             corr_reference = seed_reference
 
-        noise_pred_cond = model_val(latent_model_input, timestep, **arg_c, **corr_reference)
+        corr_kwargs = (
+            {"corr_skip_no_ref_corrector": True} if skip_first_step and not corr_reference else corr_reference
+        )
+        noise_pred_cond = model_val(latent_model_input, timestep, **arg_c, **corr_kwargs)
         if isinstance(noise_pred_cond, tuple):
             noise_pred_cond = noise_pred_cond[0]
         if current_guide_scale > 1.0:
@@ -348,6 +361,17 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
 
 def main(**kwargs):
     deep_update(cfg, kwargs)
+
+    skip_first_step = getattr(cfg, 'corr_skip_first_step_corrector', False)
+    if not isinstance(skip_first_step, bool):
+        raise ValueError('corr_skip_first_step_corrector must be a boolean')
+    if skip_first_step:
+        if cfg.model_name not in CORR_ROUTER_MODELS:
+            raise ValueError('corr_skip_first_step_corrector requires a correction-router model')
+        _, config_name = model_dict[cfg.model_name]
+        corr_config = getattr(cfg, config_name).get('corr_router_config') or {}
+        if corr_config.get('reference_mode', 'previous') != 'previous':
+            raise ValueError("corr_skip_first_step_corrector requires reference_mode='previous'")
 
     if 'sample_gpu_ids' in kwargs and kwargs['sample_gpu_ids'] is not None:
         sample_gpu_ids = ','.join(map(str, kwargs['sample_gpu_ids']))
@@ -378,6 +402,16 @@ def main(**kwargs):
     else:
         mp.spawn(worker, nprocs=cfg.gpus_per_machine, args=(cfg, ))
     return cfg
+
+
+def _sampling_input_batches(num_batches, batch_size, latent_shape, num_classes, device, *, prefix_batches=0):
+    """Draw noise and labels in order, replaying omitted earlier CFG batches."""
+    for index in range(prefix_batches + num_batches):
+        noise = torch.randn(batch_size, *latent_shape, device=device)
+        labels = torch.randint(0, num_classes, (batch_size,), device=device)
+        if index >= prefix_batches:
+            yield noise, labels
+
 
 @torch.no_grad
 def worker(gpu, cfg):
@@ -489,9 +523,13 @@ def worker(gpu, cfg):
                     if file_name.startswith('img') and file_name.endswith('.png') and '_class' in file_name:
                         existing_image_indices.add(file_name[len('img'):file_name.index('_class')])
 
-            for i in pbar:
-                noise = torch.randn(n, *latent_shape, device=gpu)
-                y = torch.randint(0, cfg.num_classes, (n,), device=gpu)
+            # The 500K first-step reevaluation uses one process per CFG.
+            # Replay its earlier CFGs' input draws to match the source run.
+            prefix_guides = getattr(cfg, '_sample_rng_prefix_guide_count', 0)
+            inputs = _sampling_input_batches(
+                iterations, n, latent_shape, cfg.num_classes, gpu, prefix_batches=prefix_guides * iterations
+            )
+            for i, (noise, y) in zip(pbar, inputs):
                 y_null = torch.tensor([cfg.num_classes] * n, device=gpu)
 
                 global_index = i * cfg.world_size + cfg.rank

@@ -1,5 +1,21 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## 采样首步 corrector 与参考侧 null-class 扫描（2026-12-03）
+
+第 1 项复用 estimated teacher、null-class 概率 0.25 的 500K EMA checkpoint，以相同
+seed、步数和两档 CFG 重评。通过 `corr_skip_first_step_corrector: true` 只在第 0 步
+conditional 前向跳过 corrector，后续使用 CFG 融合速度生成的跨步参考。与原 checkpoint
+的常规采样对照，检验首步的参考处理是否影响最终生成指标。评估产物写入独立目录。
+重评逐档启动。CFG 1.5 先推进原 CFG 1.0 对应的噪声和类别抽样，保留与原评估
+同档配对的输入。恢复时仅采样没有完整报告的 CFG 档。
+
+第 2–9 项从零训练，real-clean teacher 补齐 0.1 / 0.25 / 0.35 / 0.5 / 0.75，
+estimated teacher 新增 0.35 / 0.5 / 0.75。按同概率比较两类 teacher，按同 teacher
+比较 null-class 替换概率。均保留 t=1000 的学生参考置零、detach-base KL 和默认首步
+采样路径。4 卡运行，300K 和 500K 以 250 步采样、CFG 1.0 和 1.5 各评 50K。
+只有 300K 双档 FID 分别严格低于 30.86 和 9.73 才续训到 500K。
+[启动索引](../scripts/_run_times/2026_12_03/commands.md)
+
 ## 参考侧 null-class dropout（2026-11-25，方案 A）
 
 启动索引：[2026_11_25/commands.md](../scripts/_run_times/2026_11_25/commands.md)。

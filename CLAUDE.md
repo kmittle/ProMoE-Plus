@@ -368,6 +368,7 @@ Constraints to know:
 - FlowMatchEulerDiscreteScheduler from diffusers
 - Classifier-free guidance: runs cond and uncond forward passes separately (not batched together), applies `guidance_scale * (cond - uncond) + uncond`
 - corr_router models (`is_corr_router_model`) get, from the second step on, the previous step's conditional clean-latent estimate as `corr_reference_x0` / `corr_reference_sigma` (`models_ProMoE_TC_corr_router.sampling_reference`); the uncond pass gets none. Other models sample unchanged
+- In `reference_mode: previous`, sampling can set `corr_skip_first_step_corrector: true` to use base routing on the first conditional pass. The flag defaults to false. Its sample folder gains `_skip_step0` unless the YAML selects a separate inference output bucket.
 - Loads EMA weights (`ema_model_state_dict`) from checkpoints for sampling
 - Checkpoint selection: if `step_list_for_sample` is set, loads only those checkpoints; otherwise scans `checkpoints/` for steps divisible by `sample_every_step`
 - Supports resumable sampling — skips batches where output images already exist

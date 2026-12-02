@@ -27,6 +27,8 @@ prediction, ``x0_hat = x_{i-1} - sigma_{i-1} * v_{i-1}`` with
 ``sigma_ref = sigma_{i-1}`` (sample.py carries it over); the first step has
 none (``x0_hat = 0``, ``sigma_ref = 1``). The sampling-only switch
 ``corr_reference_velocity=cfg`` instead extrapolates with the CFG-fused velocity.
+With ``corr_skip_first_step_corrector=True``, the first conditional pass
+routes directly by its base scores.
 A training step has no previous
 step, so the model builds one for each prototype-routed image.  With
 probability ``no_reference_prob`` the image gets no reference.  Otherwise a gap
@@ -831,10 +833,12 @@ class DiT(nn.Module):
         )
         return (reference_x0, reference_sigma, use_reference, sigma), full_estimate
 
-    def _eval_reference(self, x, reference_x0, reference_sigma):
-        """Sampling: the previous step's estimate from sample.py, or none at the first step."""
+    def _eval_reference(self, x, reference_x0, reference_sigma, *, skip_when_none=False):
+        """Prepare the previous estimate or the first step's reference context."""
         if reference_x0 is None and reference_sigma is None:
-            return self._no_reference(x)
+            return None if skip_when_none else self._no_reference(x)
+        if skip_when_none:
+            raise ValueError("corr_skip_no_ref_corrector requires both reference inputs to be absent")
         if reference_x0 is None or reference_sigma is None:
             raise ValueError("corr_reference_x0 and corr_reference_sigma go together")
         batch = x.shape[0]
@@ -845,7 +849,7 @@ class DiT(nn.Module):
 
     def forward(self, x, timestep, context, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, corr_router_z=None, corr_router_noise=None,
-                **kwargs):
+                corr_skip_no_ref_corrector=False, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -857,10 +861,17 @@ class DiT(nn.Module):
             construct ``x``; required in training only for ``previous_state_mode: same_noise``.
         corr_reference_x0 / corr_reference_sigma: eval only, the previous sampling step's
             estimate of the clean latent and its noise level; omitted at the first step.
+        corr_skip_no_ref_corrector: eval only, use base routing when both reference inputs are absent.
         """
+        if not isinstance(corr_skip_no_ref_corrector, bool):
+            raise ValueError("corr_skip_no_ref_corrector must be a boolean")
+        if self.training and corr_skip_no_ref_corrector:
+            raise ValueError("corr_skip_no_ref_corrector is for sampling only")
         if not self.training:
             y, labels = self.y_embedder(context, False)
-            reference = self._eval_reference(x, corr_reference_x0, corr_reference_sigma)
+            reference = self._eval_reference(
+                x, corr_reference_x0, corr_reference_sigma, skip_when_none=corr_skip_no_ref_corrector
+            )
             return self._run(x, timestep, y, labels, reference)
         if corr_router_sigma is None or corr_router_generator is None:
             raise ValueError(

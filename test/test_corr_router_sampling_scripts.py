@@ -24,6 +24,8 @@ DROP_INFERENCE = (
     (f"{DROP_BASE}_no_ref_drop_cond_ref_300k", "conditional", [1.0, 1.5]),
     (f"{DROP_BASE}_no_ref_drop_cfg_sweep_300k", "cfg", [1.15, 1.25, 1.35]),
 )
+STEP0_SOURCE = f"{DROP_BASE}_ref_null_drop0p25"
+STEP0_INFERENCE = f"{STEP0_SOURCE}_skip_step0_500k"
 
 
 @contextlib.contextmanager
@@ -95,7 +97,9 @@ step = steps[0]
 output = Path(c.get("output_dir", "outputs")) / c["model_name"] / Path(a.config).stem
 source = Path(c.get("sample_checkpoint_dir", output / "checkpoints")) / f"ckpt_step_{step}.pth"
 assert source.is_file() and source.stat().st_size
-record("sample", mode=mode, step=step, scales=scales, source=str(source.resolve()), output=str(output.resolve()), seed=c["global_seed"])
+record("sample", mode=mode, step=step, scales=scales, source=str(source.resolve()), output=str(output.resolve()),
+       seed=c["global_seed"], skip_step0=c.get("corr_skip_first_step_corrector", False),
+       rng_prefix_guides=c.get("_sample_rng_prefix_guide_count", 0))
 if os.getenv("FAIL_SAMPLE_MODE") == mode:
     raise SystemExit(17)
 c["corr_reference_velocity"] = mode
@@ -340,6 +344,50 @@ class SamplingScriptTests(unittest.TestCase):
                 self.assertNotEqual(missing.returncode, 0)
                 self.assertIn("missing or empty", missing.stderr)
                 self.assertEqual(events(), before)
+
+    def test_step0_500k_inference_uses_original_checkpoint_and_resumes_each_cfg(self):
+        with fixture(STEP0_INFERENCE, inference=True, reference_dropout=True) as (_, output, run, events):
+            self.assert_success(run())
+            rows = events()
+            self.assertEqual([row["kind"] for row in rows], ["sample", "eval"] * 2)
+            source = output.with_name(f"004_ProMoE_B_{STEP0_SOURCE}") / "checkpoints/ckpt_step_500000.pth"
+            for prefix_guides, (scale, sampler, evaluator) in enumerate(zip((1.0, 1.5), rows[::2], rows[1::2])):
+                self.assertEqual((sampler["step"], sampler["mode"], sampler["scales"]), (500000, "cfg", [scale]))
+                self.assertIs(sampler["skip_step0"], True)
+                self.assertEqual((sampler["seed"], sampler["rng_prefix_guides"]), (0, prefix_guides))
+                self.assertEqual((sampler["source"], sampler["output"]), (str(source), str(output)))
+                self.assertEqual((sampler["gpu"], evaluator["gpu"], evaluator["count"]), ("4,5,6,7", "4", 50000))
+                expected_folder = output / "sample" / "step500000" / f"img256_cfg{scale}_seed0_FID50K_bs128_ema"
+                self.assertEqual(Path(evaluator["images"]), expected_folder / "images")
+                self.assertIn("Recall: 0.5", (expected_folder / "images_eval_openai.txt").read_text())
+            self.assertEqual(source.read_bytes(), b"original checkpoint 500000")
+            self.assertIn("output bucket is not empty", run().stderr)
+            self.assert_success(run(PROMOE_RESUME="1"))
+            self.assertEqual(events(), rows)
+
+            Path(rows[-1]["images"] + "_eval_openai.txt").unlink()
+            self.assert_success(run(PROMOE_RESUME="1"))
+            self.assertEqual(events()[len(rows):], rows[-2:])
+
+    def test_step0_500k_inference_checks_the_sampling_config(self):
+        overrides = (
+            ("step_list_for_sample", [300000], "step_list_for_sample: [500000]"),
+            ("corr_reference_separate_output", False, "separate-output layout"),
+            ("corr_reference_velocity", "conditional", "corr_reference_velocity: cfg"),
+            ("corr_skip_first_step_corrector", "true", "corr_skip_first_step_corrector: true"),
+            ("guide_scale_list", [1.5, 1.0], "guide_scale_list must match the source order"),
+        )
+        with fixture(STEP0_INFERENCE, inference=True, reference_dropout=True) as (root, output, run, events):
+            path = root / "configs" / f"004_ProMoE_B_{STEP0_INFERENCE}.yaml"
+            original = yaml.safe_load(path.read_text())
+            for key, value, message in overrides:
+                with self.subTest(key=key):
+                    path.write_text(yaml.safe_dump(dict(original, **{key: value})))
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(events(), [])
+                    self.assertFalse(output.exists())
 
     def test_reference_dropout_train_arms_use_their_own_checkpoints_and_both_phases(self):
         for arm in DROP_TRAIN + NULL_DROP_TRAIN:

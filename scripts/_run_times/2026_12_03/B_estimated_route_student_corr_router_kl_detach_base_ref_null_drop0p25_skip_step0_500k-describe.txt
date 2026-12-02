@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_skip_step0_500k
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_skip_step0_500k.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 与路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25 的常规 500K 采样。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 首步基础路由 / Step-zero base routing。打开 corr_skip_first_step_corrector，只在第 0 步无参考的 conditional 前向跳过 corrector，令 delta=0。下一个条件步起使用由前一步 CFG 融合速度生成的参考。
+2. 同权重重评 / Matched checkpoint。严格加载 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25/checkpoints/ckpt_step_500000.pth 的 EMA。模型配置与 estimated teacher、null-class 概率 0.25 的源实验一致。
+3. 四卡评估 / Evaluation。CFG 1.0 和 1.5 各采 50K 张、250 步，报告 FID、sFID、IS、Precision 和 Recall。每档以 seed=0 启动并按原顺序推进噪声和类别抽样，使 CFG 1.5 与原评估配对。结果独立写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_skip_step0_500k/。PROMOE_RESUME=1 时跳过已有完整报告的 CFG。

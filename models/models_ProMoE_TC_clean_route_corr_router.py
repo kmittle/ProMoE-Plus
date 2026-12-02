@@ -125,7 +125,8 @@ class DiT(CorrRouterDiT):
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_sigma=None, corr_router_generator=None,
-                corr_reference_x0=None, corr_reference_sigma=None, training_step=None, **kwargs):
+                corr_reference_x0=None, corr_reference_sigma=None, training_step=None,
+                corr_skip_no_ref_corrector=False, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -137,13 +138,19 @@ class DiT(CorrRouterDiT):
             The same clean latent and noise also construct the previous reference state
             when ``corr_router_config.previous_state_mode`` is ``same_noise``.
         corr_reference_x0 / corr_reference_sigma: eval only, as in models_ProMoE_TC_corr_router.
+        corr_skip_no_ref_corrector: eval only, use base routing when both reference inputs are absent.
         training_step: absolute optimizer step for the optional clean-route KL schedule.
         """
+        if not isinstance(corr_skip_no_ref_corrector, bool):
+            raise ValueError("corr_skip_no_ref_corrector must be a boolean")
         if not self.training:
             return super().forward(
                 x, timestep, context,
                 corr_reference_x0=corr_reference_x0, corr_reference_sigma=corr_reference_sigma,
+                corr_skip_no_ref_corrector=corr_skip_no_ref_corrector,
             )
+        if corr_skip_no_ref_corrector:
+            raise ValueError("corr_skip_no_ref_corrector is for sampling only")
         required = (clean_route_z, clean_route_noise, clean_route_sigma, corr_router_sigma, corr_router_generator)
         if any(value is None for value in required):
             raise ValueError(
