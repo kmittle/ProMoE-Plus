@@ -1,5 +1,29 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## Corrector 输出约束与输入消融（2026-12-04）
+
+五组从零训练，以 `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25`
+为共同对照，沿用 estimated teacher、detach-base KL 和 null-class 参考概率 0.25。
+对照 1 和 2 检验缩放 `tanh` 幅度，对照 3 检验参考 patch 的局部空间残差。
+组合 4 可分别对照 2 和 3，分辨同用两种机制的影响。第 5 组检验当前层 token
+是否为 corrector 提供补充信息。
+
+| 顺序 | 配置后缀 | 新增机制 |
+|---|---|---|
+| 1 | delta_tanh1_zm | B=1.0 的 tanh，再逐 token 中心化 |
+| 2 | delta_tanh2_zm | B=2.0 的 tanh，再逐 token 中心化 |
+| 3 | ref_dwconv3 | 位置编码前加入零初始化的 3×3 depthwise 残差 |
+| 4 | delta_tanh2_zm_ref_dwconv3 | B=2.0 的 tanh 与中心化，加参考 depthwise 残差 |
+| 5 | token_input | 投影已 detach 的 conditional token |
+
+`delta_bound=B` 约束中心化前的幅值。中心化后的理论绝对上限为
+`2B(1−1/E)`，其中 `E` 为 routed expert 数。DWConv 从已 detach 的参考 patch
+学习残差。Token 投影接收已 detach 的当前层输入。
+
+五组均使用 4 卡、seed 0、CFG 融合参考。各 checkpoint 以 250 步采样，CFG 1.0
+和 1.5 各评 50K。300K 两档 FID 分别严格低于 30.86 和 9.73 才续训同一实验至 500K。
+[12 月 4 日启动索引](../scripts/_run_times/2026_12_04/commands.md)
+
 ## 采样首步 corrector 与参考侧 null-class 扫描（2026-12-03）
 
 第 1 项复用 estimated teacher、null-class 概率 0.25 的 500K EMA checkpoint，以相同

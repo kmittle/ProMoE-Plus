@@ -343,6 +343,10 @@ Core parameters: `num_routed_experts` (typically 12), `top_k` (experts per token
   changes. If enabled, `zero_reference_at_t1000` overrides either mode at exactly the current
   timestep 1000 and does not mask the estimated teacher. Null estimates count as valid references;
   `corr_router_null_ref_frac` separately reports their fraction of prototype-routed student images.
+  `delta_bound` is an optional positive finite scale for tanh on the correction logits.
+  `delta_zero_mean` then optionally centers each token's correction across experts.
+  `use_reference_dwconv` adds a shared zero-initialized depthwise residual before position embeddings and requires `use_reference_embedding`.
+  `use_token_input` projects the detached current token into the corrector. These four options default to off.
 
 - regcombo knobs (regcombo variant only): `global_center` (bool); `ls_diag_strength` / `ls_diag_sign` / `ls_ema_beta` and `ls_count_scope` (`local` = source behaviour, `global` = all-reduced counts; needs a strength > 0); `expert_contrastive_mode` (`param` / `output`), `expert_contrastive_lam`, `expert_contrastive_temperature`, `expert_contrastive_include_bias`, `expert_contrastive_blocks` (0-based DiT block indices that must be MoE blocks; a weight without blocks, or blocks without a weight, is an error) and `expert_output_scope` (`local` / `global`, output mode only).
 

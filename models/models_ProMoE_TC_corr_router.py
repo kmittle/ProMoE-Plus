@@ -10,13 +10,19 @@ correction ``delta`` of the routed-expert scores:
 * ``c``: the sample's conditioning ``t_emb + y_emb`` (the adaLN input);
 * ``r``: the timestep embedding of the reference's noise level ``sigma_ref``.
 
-All four inputs are detached, so the corrector trains only its own weights.
+The backbone inputs are detached. Optional ``use_token_input`` adds a projection
+of the detached current token. Optional ``use_reference_dwconv`` learns a
+depthwise residual on the detached reference patch embeddings before adding
+position embeddings.
 Optional ``use_reference_embedding`` and ``use_score_input`` (both True by
 default) mask the corresponding entire input with zeros in training and
 sampling. The projections and their initialization are retained, including
 the reference projection's bias. Original cosines still enter actual routing.
 Each input is projected to ``hidden_dim``, the projections are summed, then
 SiLU and a linear map to the expert scores; that output layer starts at zero.
+Optional ``delta_bound`` applies scaled tanh before ``delta_zero_mean`` subtracts
+the token's mean correction. Centering can increase the final absolute value
+relative to the tanh bound. These four mechanisms are off by default.
 Expert selection takes the top-k of ``s + delta``, and the selected expert's
 output is weighted by ``s_sel + delta_sel``.  The routing-contrastive loss
 groups its clusters by that corrected selection; its InfoNCE matrix
@@ -102,6 +108,7 @@ routes, predicts and updates the conference weights exactly as
 """
 
 import math
+from numbers import Real
 
 import torch
 import torch.nn as nn
@@ -216,6 +223,7 @@ def parse_corr_router_config(corr_router_config):
     optional = {
         "previous_state_mode", "reference_mode", "use_reference_embedding", "use_score_input",
         "zero_reference_at_t1000", "reference_dropout_mode",
+        "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
@@ -256,12 +264,29 @@ def parse_corr_router_config(corr_router_config):
         raise ValueError("corr_router_config.reference_dropout_mode must be 'zero' or 'null_class'")
     if reference_dropout_mode == "null_class" and reference_mode != "previous":
         raise ValueError("reference_dropout_mode: null_class requires reference_mode: previous")
-    input_flags = {}
-    for name in ("use_reference_embedding", "use_score_input"):
-        value = config.get(name, True)
+    flags = {}
+    for name, default in (
+        ("use_reference_embedding", True), ("use_score_input", True),
+        ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
+    ):
+        value = config.get(name, default)
         if not isinstance(value, bool):
             raise ValueError(f"corr_router_config.{name} must be a boolean")
-        input_flags[name] = value
+        flags[name] = value
+    if flags["use_reference_dwconv"] and not flags["use_reference_embedding"]:
+        raise ValueError("use_reference_dwconv requires use_reference_embedding: true")
+
+    delta_bound = config.get("delta_bound")
+    if delta_bound is not None:
+        error = "corr_router_config.delta_bound must be None or a positive finite real number"
+        if isinstance(delta_bound, bool) or not isinstance(delta_bound, Real):
+            raise ValueError(error)
+        try:
+            delta_bound = float(delta_bound)
+        except OverflowError as exc:
+            raise ValueError(error) from exc
+        if not math.isfinite(delta_bound) or delta_bound <= 0.0:
+            raise ValueError(error)
     return {
         "hidden_dim": hidden_dim,
         "skip_intervals": skip_intervals,
@@ -270,7 +295,8 @@ def parse_corr_router_config(corr_router_config):
         "reference_dropout_mode": reference_dropout_mode,
         "previous_state_mode": previous_state_mode,
         "reference_mode": reference_mode,
-        **input_flags,
+        "delta_bound": delta_bound,
+        **flags,
     }
 
 
@@ -288,20 +314,27 @@ class RoutingCorrector(nn.Module):
     """
 
     def __init__(self, hidden_size, num_routed_experts, hidden_dim,
-                 use_reference_embedding=True, use_score_input=True):
+                 use_reference_embedding=True, use_score_input=True, *,
+                 delta_bound=None, delta_zero_mean=False, use_token_input=False):
         super().__init__()
         self.use_reference_embedding = use_reference_embedding
         self.use_score_input = use_score_input
+        self.delta_bound = delta_bound
+        self.delta_zero_mean = delta_zero_mean
         self.reference_proj = nn.Linear(hidden_size, hidden_dim)
         self.score_proj = nn.Linear(num_routed_experts, hidden_dim, bias=False)
         self.condition_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
         self.reference_sigma_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
         self.out = nn.Linear(hidden_dim, num_routed_experts)
+        self.token_proj = nn.Linear(hidden_size, hidden_dim, bias=False) if use_token_input else None
 
     @torch.no_grad()
     def reset_parameters(self, generator):
         """Xavier-uniform inputs (DiT's Linear init) drawn from ``generator``, zero output."""
-        for linear in (self.reference_proj, self.score_proj, self.condition_proj, self.reference_sigma_proj):
+        projections = (self.reference_proj, self.score_proj, self.condition_proj, self.reference_sigma_proj)
+        if self.token_proj is not None:
+            projections += (self.token_proj,)
+        for linear in projections:
             fan_out, fan_in = linear.weight.shape
             bound = math.sqrt(6.0 / (fan_in + fan_out))
             weight = torch.rand(linear.weight.shape, generator=generator) * (2.0 * bound) - bound
@@ -315,7 +348,7 @@ class RoutingCorrector(nn.Module):
         """The per-sample part of the hidden layer, (N, hidden_dim)."""
         return self.condition_proj(condition) + self.reference_sigma_proj(reference_sigma_embed)
 
-    def forward(self, reference_embed, scores, sample_hidden):
+    def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None):
         # Mask the entire input, including reference positional information.
         # Keep the projections in the graph (zero weight gradients) for DDP;
         # their parameters, initialization and the reference bias stay intact.
@@ -324,7 +357,38 @@ class RoutingCorrector(nn.Module):
         if not self.use_score_input:
             scores = torch.zeros_like(scores)
         hidden = self.reference_proj(reference_embed) + self.score_proj(scores) + sample_hidden
-        return self.out(F.silu(hidden))
+        if self.token_proj is not None:
+            if hidden_tokens is None:
+                raise ValueError("use_token_input requires hidden_tokens")
+            hidden = hidden + self.token_proj(hidden_tokens)
+        if self.delta_bound is None and not self.delta_zero_mean:
+            return self.out(F.silu(hidden))
+
+        delta = self.out(F.silu(hidden)).float()
+        limits = torch.finfo(delta.dtype)
+        if self.delta_bound is not None:
+            bound = self.delta_bound
+            # Keep valid bounds outside the normal float32 range from turning
+            # into zero or infinity during the division or multiplication.
+            if not limits.tiny <= bound <= limits.max:
+                delta = delta.double()
+                # A CUDA host-scalar division can multiply by 1 / bound.
+                # A device scalar also handles bounds with an infinite reciprocal.
+                bound = delta.new_tensor(bound)
+            delta = (bound * torch.tanh(delta / bound)).float()
+        if self.delta_zero_mean:
+            mean = delta.mean(dim=-1, keepdim=True)
+            if self.delta_bound is None or self.delta_bound >= limits.max / (2 * delta.shape[-1]):
+                # The float32 reduction can overflow even if the mean fits.
+                values = delta.detach()
+                scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+                scaled_mean = (values / scale).mean(dim=-1, keepdim=True) * scale
+                # Give the fallback the same averaging derivative without
+                # multiplying the upstream gradient by the large scale.
+                mean_gradient = (delta - values).mean(dim=-1, keepdim=True)
+                mean = torch.where(torch.isfinite(mean), mean, scaled_mean + mean_gradient)
+            delta = delta - mean
+        return delta
 
 
 class CorrRouterBlockMixin:
@@ -342,7 +406,8 @@ class CorrRouterBlockMixin:
     _corr_delta = None
     last_corr_bins = None
 
-    def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True):
+    def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
+                         *, delta_bound=None, delta_zero_mean=False, use_token_input=False):
         if self.router_weight_mode != "identity":
             raise ValueError("corr_router needs router_weight_mode: identity (the gate is the corrected score)")
         if self.phase_metric is not None:
@@ -360,6 +425,7 @@ class CorrRouterBlockMixin:
             self.corrector = RoutingCorrector(
                 self.hidden_size, self.num_routed_experts, hidden_dim,
                 use_reference_embedding=use_reference_embedding, use_score_input=use_score_input,
+                delta_bound=delta_bound, delta_zero_mean=delta_zero_mean, use_token_input=use_token_input,
             )
         self.corrector.reset_parameters(generator)
 
@@ -393,10 +459,14 @@ class CorrRouterBlockMixin:
         if cond_mask.any():
             cond_positions = torch.where(cond_mask)[0]
             # The conference cosines, operation for operation.
-            input_norm = F.normalize(flat_input[cond_positions], p=2, dim=1)
+            conditional_tokens = flat_input[cond_positions]
+            input_norm = F.normalize(conditional_tokens, p=2, dim=1)
             cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
             cos_sim = input_norm @ cluster_norm.T
-            delta = self._correction(cos_sim, cond_positions, seq_len, context)
+            correction_context = context
+            if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
+                correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
+            delta = self._correction(cos_sim, cond_positions, seq_len, correction_context)
             topk_scores, topk_idx = torch.topk(cos_sim + delta.to(cos_sim.dtype), k=self.top_k, dim=1)
             router_weights[cond_positions] = topk_scores.to(router_weights.dtype)
             expert_indices[cond_positions] = topk_idx
@@ -411,6 +481,10 @@ class CorrRouterBlockMixin:
                     self.cluster_centers.sum()
                     + sum(parameter.sum() for parameter in self.corrector.parameters())
                 )
+                # The DWConv is shared and reaches routing through this embedding.
+                reference_embed = context.get("reference_embed")
+                if reference_embed is not None and reference_embed.requires_grad:
+                    router_weights = router_weights + 0.0 * reference_embed.sum()
             if self._corr_record:
                 self.last_corr_bins = torch.zeros(len(CORR_BIN_ROWS), NUM_SIGMA_BINS, device=device)
 
@@ -429,7 +503,9 @@ class CorrRouterBlockMixin:
         sample_index = torch.div(cond_positions, seq_len, rounding_mode="floor")
         reference_embed = context["reference_embed"].reshape(-1, self.hidden_size)[cond_positions]
         sample_hidden = self.corrector.sample_hidden(context["condition"], context["reference_sigma_embed"])
-        return self.corrector(reference_embed, cos_sim.detach(), sample_hidden[sample_index])
+        return self.corrector(
+            reference_embed, cos_sim.detach(), sample_hidden[sample_index], hidden_tokens=context.get("hidden_tokens"),
+        )
 
     @torch.no_grad()
     def _record_correction(self, cos_sim, delta, topk_scores, topk_idx, cond_positions, seq_len, context):
@@ -561,6 +637,14 @@ class DiT(nn.Module):
         ])
         self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
         self.initialize_weights()
+        self.corr_ref_dwconv = None
+        if settings["use_reference_dwconv"]:
+            with torch.random.fork_rng(devices=[]):
+                self.corr_ref_dwconv = nn.Conv2d(
+                    hidden_size, hidden_size, kernel_size=3, padding=1, groups=hidden_size, bias=True,
+                )
+            nn.init.zeros_(self.corr_ref_dwconv.weight)
+            nn.init.zeros_(self.corr_ref_dwconv.bias)
 
         if not self.moe_blocks():
             raise ValueError("corr_router needs at least one MoE block")
@@ -572,6 +656,9 @@ class DiT(nn.Module):
                 settings["hidden_dim"], generator,
                 use_reference_embedding=settings["use_reference_embedding"],
                 use_score_input=settings["use_score_input"],
+                delta_bound=settings["delta_bound"],
+                delta_zero_mean=settings["delta_zero_mean"],
+                use_token_input=settings["use_token_input"],
             )
         self.skip_intervals = settings["skip_intervals"]
         self.no_reference_prob = settings["no_reference_prob"]
@@ -661,7 +748,18 @@ class DiT(nn.Module):
         # Embedded with gradient and then detached: autocast caches a weight's
         # low-precision copy whatever the grad mode, and a copy cast under
         # no_grad would cut the weight's gradient in every later use.
-        reference_embed = (self.x_embedder(reference_x0) + self.pos_embed).detach()
+        if self.corr_ref_dwconv is None:
+            reference_embed = (self.x_embedder(reference_x0) + self.pos_embed).detach()
+        else:
+            patch_ref = self.x_embedder(reference_x0).detach()
+            batch, seq_len, hidden_size = patch_ref.shape
+            grid_h = reference_x0.shape[-2] // self.patch_size
+            grid_w = reference_x0.shape[-1] // self.patch_size
+            if grid_h * grid_w != seq_len:
+                raise ValueError("corr_router reference patch grid does not match the token sequence")
+            patch_grid = patch_ref.transpose(1, 2).reshape(batch, hidden_size, grid_h, grid_w)
+            dw_out = self.corr_ref_dwconv(patch_grid).flatten(2).transpose(1, 2)
+            reference_embed = patch_ref + dw_out + self.pos_embed
         reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS).detach()
         return {
             "reference_embed": reference_embed,

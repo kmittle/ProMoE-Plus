@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 和路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 输出约束 / Delta transform。delta_bound=2.0 先对每个专家的修正量做 B×tanh(delta/B)，delta_zero_mean 再减去该 token 的专家均值。B 约束 tanh 阶段，中心化后的理论绝对上限为 2B(1−1/E)，E 为 routed expert 数。
+2. 父配置 / Control。使用 estimated teacher、detach-base KL、null-class 参考概率 0.25，以及 CFG 融合的采样参考。
+3. 四卡从零训练 / Training and evaluation。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm/。300K 和 500K 使用 250 步采样，CFG 1.0 和 1.5 各评 50K。300K 两档 FID 分别严格低于 30.86 和 9.73 后续训自身至 500K，恢复时复核门槛。
