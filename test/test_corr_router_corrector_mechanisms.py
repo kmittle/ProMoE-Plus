@@ -20,7 +20,6 @@ PARENT = "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25
 ARMS = (
     ("delta_tanh1_zm", {"delta_bound": 1.0, "delta_zero_mean": True}),
     ("delta_tanh2_zm", {"delta_bound": 2.0, "delta_zero_mean": True}),
-    ("ref_dwconv3", {"use_reference_dwconv": True}),
     ("delta_tanh2_zm_ref_dwconv3", {"delta_bound": 2.0, "delta_zero_mean": True, "use_reference_dwconv": True}),
     ("token_input", {"use_token_input": True}),
 )
@@ -84,7 +83,7 @@ class CorrectorConfigTests(unittest.TestCase):
             with self.subTest(gradient=name):
                 assert_same_bits(actual_gradients[name], gradient)
 
-    def test_five_configs_only_add_the_intended_options(self):
+    def test_four_configs_only_add_the_intended_options(self):
         source = load_config(PARENT)
         for suffix, options in ARMS:
             with self.subTest(arm=suffix):
