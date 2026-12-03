@@ -21,7 +21,7 @@ ARMS = (
     ("delta_tanh1_zm", {"delta_bound": 1.0, "delta_zero_mean": True}),
     ("delta_tanh2_zm", {"delta_bound": 2.0, "delta_zero_mean": True}),
     ("delta_tanh2_zm_ref_dwconv3", {"delta_bound": 2.0, "delta_zero_mean": True, "use_reference_dwconv": True}),
-    ("token_input", {"use_token_input": True}),
+    ("delta_tanh2_zm_token_input", {"delta_bound": 2.0, "delta_zero_mean": True, "use_token_input": True}),
 )
 
 
@@ -282,25 +282,27 @@ class CorrectorInputTests(unittest.TestCase):
         self.assertEqual(len(optional), 2 + len(model.moe_blocks()))
         self.assertTrue(all(bool((grad == 0).all()) for grad in optional))
 
-    def test_combined_experiment_trains_and_infers(self):
+    def test_combined_experiments_train_and_infer(self):
         from config import cfg
         from sample import model_dict
         from utils import deep_update
 
-        data = load_config(f"{PARENT}_delta_tanh2_zm_ref_dwconv3")
-        merged = copy.deepcopy(cfg)
-        deep_update(merged, data)
-        cls, key = model_dict[data["model_name"]]
-        kwargs = dict(merged[key], **h.MODEL_KWARGS)
-        kwargs["MoE_config"].moe_intermediate_size = 32
-        kwargs["MoE_config"].shared_expert_intermediate_size = 32
-        model = cls(**kwargs)
-        output, gradients = h.train_step(model, "clean_corr", autocast=True)
-        self.assertTrue(bool(torch.isfinite(output).all()))
-        self.assertEqual(set(gradients), {name for name, p in model.named_parameters() if p.requires_grad})
-        self.assertTrue(all(bool(torch.isfinite(gradient).all()) for gradient in gradients.values()))
         x, t, z, _, _ = h.batch()
-        with torch.no_grad():
-            result = model.eval()(x, t, h.LABELS, corr_reference_x0=z, corr_reference_sigma=t / 1000)
-        self.assertEqual(result.shape, output.shape)
-        self.assertTrue(bool(torch.isfinite(result).all()))
+        for suffix in ("delta_tanh2_zm_ref_dwconv3", "delta_tanh2_zm_token_input"):
+            with self.subTest(arm=suffix):
+                data = load_config(f"{PARENT}_{suffix}")
+                merged = copy.deepcopy(cfg)
+                deep_update(merged, data)
+                cls, key = model_dict[data["model_name"]]
+                kwargs = dict(merged[key], **h.MODEL_KWARGS)
+                kwargs["MoE_config"].moe_intermediate_size = 32
+                kwargs["MoE_config"].shared_expert_intermediate_size = 32
+                model = cls(**kwargs)
+                output, gradients = h.train_step(model, "clean_corr", autocast=True)
+                self.assertTrue(bool(torch.isfinite(output).all()))
+                self.assertEqual(set(gradients), {name for name, p in model.named_parameters() if p.requires_grad})
+                self.assertTrue(all(bool(torch.isfinite(gradient).all()) for gradient in gradients.values()))
+                with torch.no_grad():
+                    result = model.eval()(x, t, h.LABELS, corr_reference_x0=z, corr_reference_sigma=t / 1000)
+                self.assertEqual(result.shape, output.shape)
+                self.assertTrue(bool(torch.isfinite(result).all()))

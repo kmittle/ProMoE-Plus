@@ -4,16 +4,14 @@
 
 四组从零训练，以 `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25`
 为共同对照，沿用 estimated teacher、detach-base KL 和 null-class 参考概率 0.25。
-第 1 和 2 组检验缩放 `tanh` 幅度与零均值中心化；第 3 组在第 2 组基础上叠加参考
-patch 的 3×3 depthwise 残差，直接对照第 2 组检验局部空间上下文的增益；第 4 组
-检验当前层 token 是否为 corrector 提供补充信息。
+第 1 和 2 组检验缩放 `tanh` 幅度与零均值中心化（直接对照共同父配置）；第 3 和第 4 组均在第 2 组基础上单变量叠加新输入——第 3 组加入参考 patch 的 3×3 depthwise 残差，第 4 组加入当前层已 detach 的 conditional token 投影，两者均直接对照第 2 组检验增益。
 
 | 顺序 | 配置后缀 | 新增机制 |
 |---|---|---|
 | 1 | delta_tanh1_zm | B=1.0 的 tanh，再逐 token 中心化 |
 | 2 | delta_tanh2_zm | B=2.0 的 tanh，再逐 token 中心化 |
 | 3 | delta_tanh2_zm_ref_dwconv3 | B=2.0 的 tanh 与中心化，加参考 depthwise 残差 |
-| 4 | token_input | 投影已 detach 的 conditional token |
+| 4 | delta_tanh2_zm_token_input | B=2.0 的 tanh 与中心化，加当前层 detach conditional token 投影 |
 
 `delta_bound=B` 约束中心化前的幅值。中心化后的理论绝对上限为
 `2B(1−1/E)`，其中 `E` 为 routed expert 数。DWConv 从已 detach 的参考 patch

@@ -43,6 +43,8 @@ DiT_B_config:
     previous_state_mode: model_velocity
     use_reference_embedding: true
     use_score_input: true
+    delta_bound: 2.0
+    delta_zero_mean: true
     use_token_input: true
   MoE_config:
     num_routed_experts: 12

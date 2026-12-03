@@ -17,5 +17,5 @@ if [[ -z "${PROMOE_GPU_IDS_OVERRIDE:-}" ]]; then
     promoe_claim_gpus 4
     export PROMOE_GPU_IDS_OVERRIDE="${PROMOE_CLAIMED_GPUS}"
 fi
-echo "[$(date '+%H:%M:%S')] B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_token_input: using GPU(s) ${PROMOE_GPU_IDS_OVERRIDE}"
-exec bash "${REPO_ROOT}/scripts/corr_router/run_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_token_input_train_sample_eval.sh"
+echo "[$(date '+%H:%M:%S')] B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm_token_input: using GPU(s) ${PROMOE_GPU_IDS_OVERRIDE}"
+exec bash "${REPO_ROOT}/scripts/corr_router/run_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm_token_input_train_sample_eval.sh"
