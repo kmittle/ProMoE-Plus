@@ -205,6 +205,7 @@ class DiT(CorrRouterDiT):
             self._set_phase("student", sample_sigma=sigma)
             return self._run(x, timestep, y, labels, reference, record=True)
         finally:
+            self._last_corr_null_reference_mask = None
             self._set_phase(None)
 
 

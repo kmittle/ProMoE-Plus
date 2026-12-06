@@ -253,12 +253,16 @@ CLEAN_ROUTE_STAT_NAMES = (
     "clean_route_teacher_max_share",
     "clean_route_student_image_dominance",
     "clean_route_teacher_image_dominance",
+    "clean_route_student_active_experts",
+    "clean_route_student_min_active_experts",
 ) + tuple(
     f"clean_route_{field}_s{index}"
     for index in range(CLEAN_ROUTE_NUM_SIGMA_BINS)
     for field in ("kl", "agree")
 ) + tuple(
     f"clean_route_kl_b{index}" for index in range(CLEAN_ROUTE_NUM_LOGGED_BLOCKS)
+) + tuple(
+    f"clean_route_student_max_share_b{index}" for index in range(CLEAN_ROUTE_NUM_LOGGED_BLOCKS)
 )
 CORR_ROUTER_MODELS = {
     "ProMoE_TC_B_corr_router", "ProMoE_TC_B_clean_route_corr_router",
@@ -270,9 +274,15 @@ CORR_REFERENCE_MODELS = CORR_ROUTER_MODELS | {"ProMoE_TC_B_clean_route_dual_teac
 CORR_ROUTER_NUM_LOGGED_BLOCKS = 14
 CORR_ROUTER_STAT_NAMES = (
     "corr_router_delta_abs",
+    "corr_router_delta_mean",
+    "corr_router_delta_abs_max",
     "corr_router_switch_ref",
     "corr_router_switch_noref",
+    "corr_router_switch_cond_ref",
+    "corr_router_switch_null_ref",
     "corr_router_gate_mean",
+    "corr_router_gate_min",
+    "corr_router_gate_max",
     "corr_router_gate_neg_frac",
     "corr_router_ref_frac",
     "corr_router_ref_gap",
@@ -280,9 +290,11 @@ CORR_ROUTER_STAT_NAMES = (
 ) + tuple(
     f"corr_router_{field}_s{index}"
     for index in range(CORR_ROUTER_NUM_SIGMA_BINS)
-    for field in ("delta_abs", "switch_ref")
+    for field in ("delta_abs", "switch_ref", "gate_neg_frac")
 ) + tuple(
     f"corr_router_delta_abs_b{index}" for index in range(CORR_ROUTER_NUM_LOGGED_BLOCKS)
+) + tuple(
+    f"corr_router_gate_neg_frac_b{index}" for index in range(CORR_ROUTER_NUM_LOGGED_BLOCKS)
 )
 TRAINER_STATE_VERSION = 2
 LEGACY_TRAINER_STATE_VERSION = 1
@@ -1426,11 +1438,16 @@ def _collect_clean_route_stats(model):
     student_load = _per_block("last_student_load")
     teacher_load = _per_block("last_teacher_load")
     sigma_bins = _per_block("last_sigma_bins").sum(dim=0)
+    gate_sum = _per_block("last_gate_sum")
+    gate_count = _per_block("last_gate_count")
     if dist.is_available() and dist.is_initialized():
-        packed = torch.cat([student_load.reshape(-1), teacher_load.reshape(-1), sigma_bins.reshape(-1)])
+        packed = torch.cat([
+            student_load.reshape(-1), teacher_load.reshape(-1), sigma_bins.reshape(-1),
+            gate_sum.reshape(-1), gate_count.reshape(-1),
+        ])
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        student_part, teacher_part, bins_part = packed.split(
-            [student_load.numel(), teacher_load.numel(), sigma_bins.numel()]
+        student_part, teacher_part, bins_part, gate_sum, gate_count = packed.split(
+            [student_load.numel(), teacher_load.numel(), sigma_bins.numel(), gate_sum.numel(), gate_count.numel()]
         )
         student_load = student_part.view_as(student_load)
         teacher_load = teacher_part.view_as(teacher_load)
@@ -1443,6 +1460,22 @@ def _collect_clean_route_stats(model):
             return zero.clone()
         return (load[counted].max(dim=1).values / totals[counted]).mean()
 
+    student_totals = student_load.sum(dim=1)
+    student_active = (student_load > 0).sum(dim=1).float()
+    has_student_tokens = student_totals > 0
+    active_experts = (
+        student_active[has_student_tokens].mean() if bool(has_student_tokens.any()) else zero.clone()
+    )
+    min_active_experts = (
+        student_active[has_student_tokens].min() if bool(has_student_tokens.any()) else zero.clone()
+    )
+    student_max_shares = torch.where(
+        has_student_tokens,
+        student_load.max(dim=1).values / student_totals.clamp_min(1.0),
+        zero,
+    )
+    total_gate_count = gate_count.sum()
+
     kl = _per_block("last_kl")
     stats = {
         "clean_route_align_loss": _per_block("last_align_loss").sum(),
@@ -1454,11 +1487,15 @@ def _collect_clean_route_stats(model):
         "clean_route_agreement": _per_block("last_agreement").mean(),
         "clean_route_student_entropy": _per_block("last_student_entropy").mean(),
         "clean_route_teacher_entropy": _per_block("last_teacher_entropy").mean(),
-        "clean_route_gate_mean": _per_block("last_gate_mean").mean(),
+        "clean_route_gate_mean": torch.where(
+            total_gate_count > 0, gate_sum.sum() / total_gate_count.clamp_min(1.0), zero
+        ),
         "clean_route_student_max_share": _max_share(student_load),
         "clean_route_teacher_max_share": _max_share(teacher_load),
         "clean_route_student_image_dominance": _per_block("last_student_image_dominance").mean(),
         "clean_route_teacher_image_dominance": _per_block("last_teacher_image_dominance").mean(),
+        "clean_route_student_active_experts": active_experts,
+        "clean_route_student_min_active_experts": min_active_experts,
     }
     counts = sigma_bins[2]
     for index in range(CLEAN_ROUTE_NUM_SIGMA_BINS):
@@ -1468,6 +1505,9 @@ def _collect_clean_route_stats(model):
         stats[f"clean_route_agree_s{index}"] = torch.where(has_tokens, sigma_bins[1, index] / denominator, zero)
     for index in range(CLEAN_ROUTE_NUM_LOGGED_BLOCKS):
         stats[f"clean_route_kl_b{index}"] = kl[index] if index < len(blocks) else zero.clone()
+        stats[f"clean_route_student_max_share_b{index}"] = (
+            student_max_shares[index] if index < len(blocks) else zero.clone()
+        )
     return stats
 
 
@@ -1522,9 +1562,10 @@ def _collect_corr_router_stats(model):
 
     blocks = module.moe_blocks()
     if (module.last_corr_reference is None or module.last_corr_null_ref_count is None
-            or any(block.last_corr_bins is None for block in blocks)):
+            or any(block.last_corr_bins is None or block.last_corr_extrema is None for block in blocks)):
         raise RuntimeError("corr_router diagnostics are missing: the training pass did not run")
     bins = torch.stack([block.last_corr_bins.detach().float() for block in blocks])
+    extrema = torch.stack([block.last_corr_extrema.detach().float() for block in blocks])
     reference = torch.cat((module.last_corr_reference.detach().float(),
                            module.last_corr_null_ref_count.detach().float().reshape(1)))
     if dist.is_available() and dist.is_initialized():
@@ -1532,6 +1573,11 @@ def _collect_corr_router_stats(model):
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)
         bins_part, reference = packed.split([bins.numel(), reference.numel()])
         bins = bins_part.view_as(bins)
+        extrema_max = extrema[:, (0, 2)].contiguous()
+        extrema_min = extrema[:, 1].contiguous()
+        dist.all_reduce(extrema_max, op=dist.ReduceOp.MAX)
+        dist.all_reduce(extrema_min, op=dist.ReduceOp.MIN)
+        extrema = torch.stack((extrema_max[:, 0], extrema_min, extrema_max[:, 1]), dim=1)
 
     zero = torch.zeros((), device=bins.device, dtype=torch.float32)
 
@@ -1541,11 +1587,22 @@ def _collect_corr_router_stats(model):
     row = {name: index for index, name in enumerate(CORR_BIN_ROWS)}
     per_bin = bins.sum(dim=0)
     total = per_bin.sum(dim=1)
+    has_tokens = total[row["tokens"]] > 0
     stats = {
         "corr_router_delta_abs": _ratio(total[row["delta_abs"]], total[row["tokens"]]),
+        "corr_router_delta_mean": _ratio(total[row["delta_mean"]], total[row["tokens"]]),
+        "corr_router_delta_abs_max": torch.where(has_tokens, extrema[:, 0].max(), zero),
         "corr_router_switch_ref": _ratio(total[row["switch_ref"]], total[row["ref_tokens"]]),
         "corr_router_switch_noref": _ratio(total[row["switch_noref"]], total[row["noref_tokens"]]),
+        "corr_router_switch_cond_ref": _ratio(
+            total[row["switch_cond_ref"]], total[row["cond_ref_tokens"]]
+        ),
+        "corr_router_switch_null_ref": _ratio(
+            total[row["switch_null_ref"]], total[row["null_ref_tokens"]]
+        ),
         "corr_router_gate_mean": _ratio(total[row["gate"]], total[row["tokens"]]),
+        "corr_router_gate_min": torch.where(has_tokens, extrema[:, 1].min(), zero),
+        "corr_router_gate_max": torch.where(has_tokens, extrema[:, 2].max(), zero),
         "corr_router_gate_neg_frac": _ratio(total[row["gate_negative"]], total[row["tokens"]]),
         "corr_router_ref_frac": _ratio(reference[0], reference[1]),
         "corr_router_ref_gap": _ratio(reference[2], reference[0]),
@@ -1558,10 +1615,17 @@ def _collect_corr_router_stats(model):
         stats[f"corr_router_switch_ref_s{index}"] = _ratio(
             per_bin[row["switch_ref"], index], per_bin[row["ref_tokens"], index]
         )
+        stats[f"corr_router_gate_neg_frac_s{index}"] = _ratio(
+            per_bin[row["gate_negative"], index], per_bin[row["tokens"], index]
+        )
     per_block = bins.sum(dim=2)
     for index in range(CORR_ROUTER_NUM_LOGGED_BLOCKS):
         stats[f"corr_router_delta_abs_b{index}"] = (
             _ratio(per_block[index, row["delta_abs"]], per_block[index, row["tokens"]])
+            if index < len(blocks) else zero.clone()
+        )
+        stats[f"corr_router_gate_neg_frac_b{index}"] = (
+            _ratio(per_block[index, row["gate_negative"]], per_block[index, row["tokens"]])
             if index < len(blocks) else zero.clone()
         )
     return stats
@@ -3409,6 +3473,28 @@ def worker(gpu, cfg):
             _reduce_regcombo_stats(logged_loss_dict)
         if cfg.model_name in CLEAN_ROUTE_MODELS:
             _reduce_clean_route_stats(logged_loss_dict)
+        if cfg.model_name in CLEAN_ROUTE_MODELS:
+            # Auxiliary losses are attached to the autograd graph by
+            # AddAuxiliaryLoss.  This detached display value makes their
+            # contribution visible without changing the tensor passed below.
+            logged_loss_dict["clean_route_total_loss"] = (
+                logged_loss_dict["mse_loss"]
+                + logged_loss_dict["clean_route_align_loss"]
+                + logged_loss_dict["clean_route_contrastive_loss"]
+            ).detach()
+
+        scaler.unscale_(optimizer)
+        grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+        logged_loss_dict["grad_norm_preclip"] = (
+            grad_norm.detach().float()
+            if torch.is_tensor(grad_norm)
+            else torch.tensor(float(grad_norm), dtype=torch.float32)
+        )
+        if (cfg.model_name in REGCOMBO_MODELS and cfg.rank == 0
+                and step % cfg.log_interval == 0):
+            # The norm before clipping: an expert term that dominates the
+            # update shows here before it shows in the loss.
+            writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
         if step % cfg.log_interval == 0:
             logging.info(format_loss_log(epoch, step, logged_loss_dict))
         if cfg.rank == 0:
@@ -3420,14 +3506,6 @@ def worker(gpu, cfg):
                            if getattr(m, "last_mean_eps", None) is not None]
                 if _ls_eps:
                     writer.add_scalar('lsreg/mean_eps', float(torch.stack(_ls_eps).mean()), step)
-
-        scaler.unscale_(optimizer)
-        grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-        if (cfg.model_name in REGCOMBO_MODELS and cfg.rank == 0
-                and step % cfg.log_interval == 0):
-            # The norm before clipping: an expert term that dominates the
-            # update shows here before it shows in the loss.
-            writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
         scaler.step(optimizer)
         scaler.update()
         # Update noise expert as EMA of shared expert (if model supports it)

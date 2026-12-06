@@ -203,6 +203,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self.last_student_entropy = None
         self.last_teacher_entropy = None
         self.last_gate_mean = None
+        self.last_gate_sum = None
+        self.last_gate_count = None
         self.last_student_load = None
         self.last_teacher_load = None
         self.last_student_image_dominance = None
@@ -348,6 +350,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             self.last_agreement = agreement.mean()
             self.last_student_entropy = -(log_p.exp() * log_p).sum(dim=1).mean()
             self.last_gate_mean = weights[:, 0].float().mean()
+            self.last_gate_sum = weights[:, 0].float().sum()
+            self.last_gate_count = zero.new_tensor(float(weights.shape[0]))
             self.last_student_load = self._load(top1)
             self.last_student_image_dominance = self._image_dominance(top1, seq_len)
             token_sigma = self._token_sigma(routed, seq_len, device)
@@ -383,6 +387,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self.last_student_entropy = zero
         self.last_teacher_entropy = zero
         self.last_gate_mean = zero
+        self.last_gate_sum = zero
+        self.last_gate_count = zero
         self.last_student_load = zero.new_zeros(self.num_routed_experts)
         self.last_teacher_load = zero.new_zeros(self.num_routed_experts)
         self.last_student_image_dominance = zero

@@ -152,6 +152,11 @@ CORR_BIN_ROWS = (
     "noref_tokens",
     "gate",
     "gate_negative",
+    "delta_mean",
+    "switch_cond_ref",
+    "cond_ref_tokens",
+    "switch_null_ref",
+    "null_ref_tokens",
 )
 # Seed of the private generator that initialises the correctors.
 CORRECTOR_INIT_SEED = 20261022
@@ -438,6 +443,7 @@ class CorrRouterBlockMixin:
     _corr_record = False
     _corr_delta = None
     last_corr_bins = None
+    last_corr_extrema = None
     gate_score_source = "corrected"
 
     def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
@@ -535,6 +541,9 @@ class CorrRouterBlockMixin:
                     router_weights = router_weights + 0.0 * reference_embed.sum()
             if self._corr_record:
                 self.last_corr_bins = torch.zeros(len(CORR_BIN_ROWS), NUM_SIGMA_BINS, device=device)
+                self.last_corr_extrema = torch.tensor(
+                    [-float("inf"), float("inf"), -float("inf")], device=device
+                )
 
         router_weights = router_weights.view(batch_size, seq_len, self.top_k)
         expert_indices = expert_indices.view(batch_size, seq_len, self.top_k)
@@ -561,6 +570,11 @@ class CorrRouterBlockMixin:
         sample_index = torch.div(cond_positions, seq_len, rounding_mode="floor")
         sigma = context["sample_sigma"].to(device=device, dtype=torch.float32)[sample_index]
         referenced = context["has_reference"].to(device=device)[sample_index].float()
+        is_null_reference = context.get("is_null_reference")
+        if is_null_reference is None:
+            null_reference = torch.zeros_like(referenced, dtype=torch.bool)
+        else:
+            null_reference = is_null_reference.to(device=device)[sample_index].bool()
         bins = (sigma * NUM_SIGMA_BINS).long().clamp_(0, NUM_SIGMA_BINS - 1)
         # The same selection call on both sides, so a tie cannot read as a switch.
         uncorrected_top1 = torch.topk(cos_sim, k=self.top_k, dim=1).indices[:, 0]
@@ -575,10 +589,20 @@ class CorrRouterBlockMixin:
             1.0 - referenced,
             gate,
             (gate < 0).float(),
+            delta.float().mean(dim=1),
+            switched * referenced * (~null_reference).float(),
+            referenced * (~null_reference).float(),
+            switched * referenced * null_reference.float(),
+            referenced * null_reference.float(),
         ])
         table = torch.zeros(len(CORR_BIN_ROWS), NUM_SIGMA_BINS, device=device)
         table.index_add_(1, bins, rows)
         self.last_corr_bins = table
+        self.last_corr_extrema = torch.stack([
+            delta.float().abs().max(),
+            gate.min(),
+            gate.max(),
+        ])
 
 
 class SparseMoeBlock(CorrRouterBlockMixin, ConferenceSparseMoeBlock):
@@ -728,6 +752,7 @@ class DiT(nn.Module):
         # of the reference images] of the latest training step, for train.py.
         self.last_corr_reference = None
         self.last_corr_null_ref_count = None
+        self._last_corr_null_reference_mask = None
         self.is_corr_router_model = True
 
     def moe_blocks(self):
@@ -801,6 +826,7 @@ class DiT(nn.Module):
 
     def _corr_context(self, reference, c, timestep=None):
         reference_x0, reference_sigma, has_reference, sample_sigma = reference
+        is_null_reference = torch.zeros_like(has_reference, dtype=torch.bool)
         if reference_x0.dim() != 4:
             reference_x0 = reference_x0.squeeze(2)
         # Embedded with gradient and then detached: autocast caches a weight's
@@ -842,6 +868,7 @@ class DiT(nn.Module):
             "condition": c.detach(),
             "reference_sigma_embed": reference_sigma_embed,
             "has_reference": has_reference,
+            "is_null_reference": is_null_reference,
             "sample_sigma": sample_sigma,
         }
 
@@ -861,6 +888,13 @@ class DiT(nn.Module):
         blocks = self.moe_blocks()
         if reference is not None:
             context = self._corr_context(reference, c, timestep)
+            if (
+                record
+                and self._last_corr_null_reference_mask is not None
+                and self._last_corr_null_reference_mask.shape == context["has_reference"].shape
+            ):
+                context["is_null_reference"] = self._last_corr_null_reference_mask
+                self._last_corr_null_reference_mask = None
             for block in blocks:
                 block.set_corr_context(context, record=record)
         try:
@@ -1007,6 +1041,7 @@ class DiT(nn.Module):
         self.last_corr_null_ref_count = (
             reference_sigma.new_zeros(()) if null_reference is None else null_reference.sum().float()
         )
+        self._last_corr_null_reference_mask = None if null_reference is None else null_reference.detach()
         return (reference_x0, reference_sigma, use_reference, sigma), full_estimate
 
     def _eval_reference(self, x, reference_x0, reference_sigma, *, skip_when_none=False):
@@ -1059,13 +1094,16 @@ class DiT(nn.Module):
 
         y, labels = self.y_embedder(context, True)
         sigma = corr_router_sigma.reshape(-1).float()
-        reference = self._training_reference(
-            x, timestep, sigma, y, labels, corr_router_generator, z=corr_router_z, noise=corr_router_noise
-        )
-        # The no-grad passes above left history-free weight casts in the
-        # autocast cache; drop them so this pass casts afresh (see _corr_context).
-        torch.clear_autocast_cache()
-        return self._run(x, timestep, y, labels, reference, record=True)
+        try:
+            reference = self._training_reference(
+                x, timestep, sigma, y, labels, corr_router_generator, z=corr_router_z, noise=corr_router_noise
+            )
+            # The no-grad passes above left history-free weight casts in the
+            # autocast cache; drop them so this pass casts afresh (see _corr_context).
+            torch.clear_autocast_cache()
+            return self._run(x, timestep, y, labels, reference, record=True)
+        finally:
+            self._last_corr_null_reference_mask = None
 
     def forward_with_cfg(self, x, t, y, cfg_scale):
         """
