@@ -1,0 +1,10 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_kl_block_mean
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_kl_block_mean.yaml
+基线 / Baseline: ProMoE-TC estimated-clean teacher、detach-base KL、null-class 参考概率 0.25 的父实验。
+直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core change:
+仅设置 `clean_route_config.align_block_reduction: mean`。每个 MoE block 的 KL 注入权重除以模型 MoE block 总数，跨 block 汇总后为各 block KL 的均值；routing contrastive、参考生成、训练与采样流程保持父实验设置。
+
+训练与评估 / Training and evaluation:
+四卡、seed 0、global batch 256、lr 1e-4、workers 16，从零训练到 300K。CFG 1.0/1.5 各采样 50K、250 步；两档 FID 严格低于 30.86/9.73 后续训自身至 500K 并复评。采样使用 `corr_reference_velocity: cfg`。

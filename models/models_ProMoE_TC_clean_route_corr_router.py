@@ -84,6 +84,7 @@ class DiT(CorrRouterDiT):
     and the routing correction.
     """
     moe_block_class = SparseMoeBlock
+    allow_base_gate_score_source = True
 
     def __init__(self, *args, clean_route_config=None, **kwargs):
         # This flag belongs only to the combination: standalone clean_route
@@ -115,7 +116,8 @@ class DiT(CorrRouterDiT):
             block.align_detach_correction = detach_correction
             block.align_detach_base = detach_base
             block.configure_clean_route(
-                settings["contrastive_source"], settings["align_lam"], settings["align_temperature"]
+                settings["contrastive_source"], settings["align_lam"], settings["align_temperature"],
+                settings["align_block_reduction"], len(self.moe_blocks()),
             )
         self.is_clean_route_model = True
 

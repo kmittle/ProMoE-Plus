@@ -1,0 +1,10 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap.yaml
+基线 / Baseline: ProMoE-TC estimated-clean teacher、detach-base KL、null-class 参考概率 0.25 的父实验。
+直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core change:
+仅设置 `corr_router_config.reference_time_mode: log_gap`。矫正器的参考时间输入替换为当前 timestep 与 `sigma_ref` 的连续相对步距对数正余弦 66 维编码，`condition = t + y`、参考 patch、原始分数、专家选择和采样流程保持父实验设置。
+
+训练与评估 / Training and evaluation:
+四卡、seed 0、global batch 256、lr 1e-4、workers 16，从零训练到 300K。CFG 1.0/1.5 各采样 50K、250 步；两档 FID 严格低于 30.86/9.73 后续训自身至 500K 并复评。采样使用 `corr_reference_velocity: cfg`。

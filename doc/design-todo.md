@@ -1,5 +1,19 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## KL block reduction、参考预测纯基础路由与 corrector 输入消融（2026-12-06）
+
+本批以 `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25` 为共同父实验，四个新实验均为严格单变量、4 卡从零训练。除列出的单一配置键外，四组彼此不叠加，也不叠加 2026-12-04 的 corrector 机制，不改变 `corr_reference_velocity: cfg` 或采样首步流程。
+
+| 实验 | 唯一新增配置 | 目的 |
+|---|---|---|
+| `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_kl_block_mean` | `clean_route_config.align_block_reduction: mean` | 将每个 MoE block 的 KL 注入按模型 MoE block 总数归一化，汇总后记录真实块均值 |
+| `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr` | `corr_router_config.reference_velocity_use_corrector: false` | 训练参考图的辅助预测使用 `reference=None` 的纯基础路由，避免在 OOD 零参考上运行 corrector |
+| `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate` | `corr_router_config.gate_score_source: base` | 专家仍按 `s + delta` 选择，MoE FFN 门控改用被选专家的原始余弦，KL 继续训练 delta |
+| `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap` | `corr_router_config.reference_time_mode: log_gap` | 用当前 timestep 与参考 sigma 的连续相对步距对数正余弦 66 维编码替换 sigma_ref MLP 输入 |
+
+四个开关默认分别为 `sum`、`true`、`corrected` 与 `sigma_ref`，缺省或显式默认值保持当前 HEAD 的初始化、前向、日志和梯度逐 bit 兼容。训练在 300K 评估 CFG 1.0/1.5 各 50K，只有两档 FID 严格低于 30.86/9.73 才续训各自权重至 500K。
+[启动索引](../scripts/_run_times/2026_12_06/commands.md)
+
 ## Corrector 输出约束与输入消融（2026-12-04）
 
 四组从零训练，以 `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25`

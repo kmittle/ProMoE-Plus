@@ -24,9 +24,16 @@ Optional ``delta_bound`` applies scaled tanh before ``delta_zero_mean`` subtract
 the token's mean correction. Centering can increase the final absolute value
 relative to the tanh bound. These four mechanisms are off by default.
 Expert selection takes the top-k of ``s + delta``, and the selected expert's
-output is weighted by ``s_sel + delta_sel``.  The routing-contrastive loss
+output is weighted by ``s_sel + delta_sel``.  The clean-route KL combination
+can opt into raw selected cosines for that output gate while retaining the
+corrected selection.  The routing-contrastive loss
 groups its clusters by that corrected selection; its InfoNCE matrix
 (prototypes against cluster means) is the conference one.
+
+The corrector's reference-time input is the timestep embedding of
+``sigma_ref`` by default.  ``reference_time_mode: log_gap`` replaces only
+that input with a fixed 66-dimensional encoding of the continuous gap between
+the current timestep and ``sigma_ref``.
 
 The reference.  By default, at sampling step i it is the previous step's conditional
 prediction, ``x0_hat = x_{i-1} - sigma_{i-1} * v_{i-1}`` with
@@ -122,6 +129,9 @@ from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbed
 
 CORR_ROUTER_CONFIG_KEYS = ("hidden_dim", "skip_intervals", "no_reference_prob")
 CURRENT_REFERENCE_MODES = ("current", "current_history", "current_refined")
+GATE_SCORE_SOURCES = ("corrected", "base")
+REFERENCE_TIME_MODES = ("sigma_ref", "log_gap")
+LOG_GAP_EMBED_DIM = 66
 # The conference block sends the dropped class label to the unconditional expert.
 UNCOND_LABEL = 1000
 # train.py and sample.py both use t = 1000 * sigma.
@@ -224,6 +234,8 @@ def parse_corr_router_config(corr_router_config):
         "previous_state_mode", "reference_mode", "use_reference_embedding", "use_score_input",
         "zero_reference_at_t1000", "reference_dropout_mode",
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
+        "reference_velocity_use_corrector",
+        "gate_score_source", "reference_time_mode",
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
@@ -268,6 +280,7 @@ def parse_corr_router_config(corr_router_config):
     for name, default in (
         ("use_reference_embedding", True), ("use_score_input", True),
         ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
+        ("reference_velocity_use_corrector", True),
     ):
         value = config.get(name, default)
         if not isinstance(value, bool):
@@ -275,6 +288,19 @@ def parse_corr_router_config(corr_router_config):
         flags[name] = value
     if flags["use_reference_dwconv"] and not flags["use_reference_embedding"]:
         raise ValueError("use_reference_dwconv requires use_reference_embedding: true")
+
+    gate_score_source = config.get("gate_score_source", "corrected")
+    if not isinstance(gate_score_source, str) or gate_score_source not in GATE_SCORE_SOURCES:
+        raise ValueError(
+            "corr_router_config.gate_score_source must be one of "
+            f"{GATE_SCORE_SOURCES} and must be a string"
+        )
+    reference_time_mode = config.get("reference_time_mode", "sigma_ref")
+    if not isinstance(reference_time_mode, str) or reference_time_mode not in REFERENCE_TIME_MODES:
+        raise ValueError(
+            "corr_router_config.reference_time_mode must be one of "
+            f"{REFERENCE_TIME_MODES} and must be a string"
+        )
 
     delta_bound = config.get("delta_bound")
     if delta_bound is not None:
@@ -296,6 +322,8 @@ def parse_corr_router_config(corr_router_config):
         "previous_state_mode": previous_state_mode,
         "reference_mode": reference_mode,
         "delta_bound": delta_bound,
+        "gate_score_source": gate_score_source,
+        "reference_time_mode": reference_time_mode,
         **flags,
     }
 
@@ -307,24 +335,29 @@ class RoutingCorrector(nn.Module):
     """Two-layer MLP from the corrector inputs to a correction of the expert scores.
 
     The per-token inputs (the reference embedding and the raw cosines) and the
-    per-sample inputs (the conditioning and the reference noise-level
-    embedding) are each projected to ``hidden_dim`` and summed; SiLU; then a
-    linear map to the ``num_routed_experts`` scores.  ``reset_parameters``
-    zeroes that output layer, so a fresh corrector returns exactly zero.
+    per-sample inputs (the conditioning and the reference-time embedding) are
+    each projected to ``hidden_dim`` and summed; SiLU; then a linear map to the
+    ``num_routed_experts`` scores.  ``reset_parameters`` zeroes that output
+    layer, so a fresh corrector returns exactly zero.
     """
 
     def __init__(self, hidden_size, num_routed_experts, hidden_dim,
                  use_reference_embedding=True, use_score_input=True, *,
-                 delta_bound=None, delta_zero_mean=False, use_token_input=False):
+                 delta_bound=None, delta_zero_mean=False, use_token_input=False,
+                 reference_time_mode="sigma_ref"):
         super().__init__()
+        if reference_time_mode not in REFERENCE_TIME_MODES:
+            raise ValueError(f"unknown corr_router reference time mode {reference_time_mode!r}")
         self.use_reference_embedding = use_reference_embedding
         self.use_score_input = use_score_input
         self.delta_bound = delta_bound
         self.delta_zero_mean = delta_zero_mean
+        self.reference_time_mode = reference_time_mode
         self.reference_proj = nn.Linear(hidden_size, hidden_dim)
         self.score_proj = nn.Linear(num_routed_experts, hidden_dim, bias=False)
         self.condition_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
-        self.reference_sigma_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
+        reference_time_dim = hidden_size if reference_time_mode == "sigma_ref" else LOG_GAP_EMBED_DIM
+        self.reference_sigma_proj = nn.Linear(reference_time_dim, hidden_dim, bias=False)
         self.out = nn.Linear(hidden_dim, num_routed_experts)
         self.token_proj = nn.Linear(hidden_size, hidden_dim, bias=False) if use_token_input else None
 
@@ -405,9 +438,11 @@ class CorrRouterBlockMixin:
     _corr_record = False
     _corr_delta = None
     last_corr_bins = None
+    gate_score_source = "corrected"
 
     def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
-                         *, delta_bound=None, delta_zero_mean=False, use_token_input=False):
+                         *, delta_bound=None, delta_zero_mean=False, use_token_input=False,
+                         gate_score_source="corrected", reference_time_mode="sigma_ref"):
         if self.router_weight_mode != "identity":
             raise ValueError("corr_router needs router_weight_mode: identity (the gate is the corrected score)")
         if self.phase_metric is not None:
@@ -418,6 +453,8 @@ class CorrRouterBlockMixin:
             # sample.py gives the uncond pass no reference; without the uncond
             # expert its tokens would be prototype-routed and miss one.
             raise ValueError("corr_router needs use_uncond_expert: True (dropped labels go to the uncond expert)")
+        if gate_score_source not in GATE_SCORE_SOURCES:
+            raise ValueError(f"unknown corr_router gate score source {gate_score_source!r}")
         # Built inside fork_rng and initialised from ``generator``: adding the
         # corrector leaves the global RNG, and with it every later draw,
         # exactly as the conference model leaves it.
@@ -426,8 +463,10 @@ class CorrRouterBlockMixin:
                 self.hidden_size, self.num_routed_experts, hidden_dim,
                 use_reference_embedding=use_reference_embedding, use_score_input=use_score_input,
                 delta_bound=delta_bound, delta_zero_mean=delta_zero_mean, use_token_input=use_token_input,
+                reference_time_mode=reference_time_mode,
             )
         self.corrector.reset_parameters(generator)
+        self.gate_score_source = gate_score_source
 
     def set_corr_context(self, context, record=False):
         """Enter a pass with corrector inputs ``context`` (a dict built by the model), or leave it (``None``)."""
@@ -468,10 +507,19 @@ class CorrRouterBlockMixin:
                 correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
             delta = self._correction(cos_sim, cond_positions, seq_len, correction_context)
             topk_scores, topk_idx = torch.topk(cos_sim + delta.to(cos_sim.dtype), k=self.top_k, dim=1)
-            router_weights[cond_positions] = topk_scores.to(router_weights.dtype)
+            if self.gate_score_source == "base":
+                gate_scores = cos_sim.gather(1, topk_idx)
+            else:
+                gate_scores = topk_scores
+            router_weights[cond_positions] = gate_scores.to(router_weights.dtype)
             expert_indices[cond_positions] = topk_idx
             if self._corr_record:
-                self._record_correction(cos_sim, delta, topk_scores, topk_idx, cond_positions, seq_len, context)
+                self._record_correction(cos_sim, delta, gate_scores, topk_idx, cond_positions, seq_len, context)
+            if self.gate_score_source == "base" and torch.is_grad_enabled():
+                # Base gates remove the FM path through delta. Keep a zero
+                # graph edge after the in-place gate assignment so DDP still
+                # sees every corrector parameter for an all-conditional batch.
+                router_weights = router_weights + 0.0 * delta.sum()
         else:
             if torch.is_grad_enabled():
                 # No prototype-routed token here: keep the prototypes and the
@@ -585,6 +633,7 @@ class DiT(nn.Module):
     Diffusion model with a Transformer backbone and the routing correction.
     """
     moe_block_class = SparseMoeBlock
+    allow_base_gate_score_source = False
 
     def __init__(
         self,
@@ -610,6 +659,10 @@ class DiT(nn.Module):
         if num_classes != UNCOND_LABEL:
             raise ValueError(f"corr_router assumes {UNCOND_LABEL} classes: the dropped label is the uncond label")
         settings = parse_corr_router_config(corr_router_config)
+        if settings["gate_score_source"] == "base" and not self.allow_base_gate_score_source:
+            raise ValueError(
+                "corr_router_config.gate_score_source: base requires the clean-route KL combination model"
+            )
         if settings["reference_dropout_mode"] == "null_class" and not class_dropout_prob > 0:
             raise ValueError("reference_dropout_mode: null_class requires the null class embedding (class_dropout_prob > 0)")
         self.learn_sigma = learn_sigma
@@ -659,6 +712,8 @@ class DiT(nn.Module):
                 delta_bound=settings["delta_bound"],
                 delta_zero_mean=settings["delta_zero_mean"],
                 use_token_input=settings["use_token_input"],
+                gate_score_source=settings["gate_score_source"],
+                reference_time_mode=settings["reference_time_mode"],
             )
         self.skip_intervals = settings["skip_intervals"]
         self.no_reference_prob = settings["no_reference_prob"]
@@ -666,6 +721,9 @@ class DiT(nn.Module):
         self.reference_dropout_mode = settings["reference_dropout_mode"]
         self.previous_state_mode = settings["previous_state_mode"]
         self.reference_mode = settings["reference_mode"]
+        self.reference_velocity_use_corrector = settings["reference_velocity_use_corrector"]
+        self.gate_score_source = settings["gate_score_source"]
+        self.reference_time_mode = settings["reference_time_mode"]
         # [reference images, prototype-routed images, summed sigma_ref - sigma
         # of the reference images] of the latest training step, for train.py.
         self.last_corr_reference = None
@@ -741,7 +799,7 @@ class DiT(nn.Module):
         """The predicted velocity (the first ``in_channels`` output channels), shaped like ``like``."""
         return output[:, : self.in_channels].reshape(like.shape)
 
-    def _corr_context(self, reference, c):
+    def _corr_context(self, reference, c, timestep=None):
         reference_x0, reference_sigma, has_reference, sample_sigma = reference
         if reference_x0.dim() != 4:
             reference_x0 = reference_x0.squeeze(2)
@@ -760,7 +818,25 @@ class DiT(nn.Module):
             patch_grid = patch_ref.transpose(1, 2).reshape(batch, hidden_size, grid_h, grid_w)
             dw_out = self.corr_ref_dwconv(patch_grid).flatten(2).transpose(1, 2)
             reference_embed = patch_ref + dw_out + self.pos_embed
-        reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS).detach()
+        if self.reference_time_mode == "sigma_ref":
+            # Keep the original expression unchanged for the default mode.
+            reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS).detach()
+        else:
+            if timestep is None:
+                raise ValueError("corr_router log_gap reference time needs the current timestep")
+            current_sigma = timestep.reshape(-1).to(device=reference_sigma.device, dtype=torch.float32)
+            if self.reference_mode in ("current", "current_refined"):
+                delta_sigma = torch.zeros_like(reference_sigma, dtype=torch.float32)
+            else:
+                delta_sigma = (
+                    reference_sigma.reshape(-1).float() - current_sigma / NUM_TRAIN_TIMESTEPS
+                ).clamp_min(0.0)
+            u = torch.log1p(delta_sigma * NUM_TRAIN_TIMESTEPS)
+            positional = TimestepEmbedder.timestep_embedding(u * 4.0, dim=64, max_period=100)
+            normalized = torch.stack(
+                (delta_sigma, u / math.log(NUM_TRAIN_TIMESTEPS + 1.0)), dim=1
+            )
+            reference_sigma_embed = torch.cat((positional, normalized), dim=1).to(dtype=c.dtype).detach()
         return {
             "reference_embed": reference_embed,
             "condition": c.detach(),
@@ -784,7 +860,7 @@ class DiT(nn.Module):
         c = t + y                                # (N, D)
         blocks = self.moe_blocks()
         if reference is not None:
-            context = self._corr_context(reference, c)
+            context = self._corr_context(reference, c, timestep)
             for block in blocks:
                 block.set_corr_context(context, record=record)
         try:
@@ -808,7 +884,9 @@ class DiT(nn.Module):
         return reference
 
     def _reference_velocity(self, x, timestep, y, labels):
-        return self._velocity(self._run(x, timestep, y, labels, self._no_reference(x)), x)
+        if self.reference_velocity_use_corrector:
+            return self._velocity(self._run(x, timestep, y, labels, self._no_reference(x)), x)
+        return self._velocity(self._run(x, timestep, y, labels, None), x)
 
     @torch.no_grad()
     def _estimate_with_null_references(self, x, timestep, sigma, reference_sigma, y, labels,

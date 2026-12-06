@@ -56,7 +56,9 @@ CLEAN_ROUTE_CONFIG_KEYS = (
     "align_temperature",
 )
 CLEAN_ROUTE_SCHEDULE_KEYS = ("align_start_step", "align_warmup_steps")
+CLEAN_ROUTE_OPTIONAL_KEYS = ("align_block_reduction",)
 CONTRASTIVE_SOURCES = ("student", "teacher")
+ALIGN_BLOCK_REDUCTIONS = ("sum", "mean")
 # The conference block sends the dropped class label to the unconditional expert.
 UNCOND_LABEL = 1000
 # Diagnostics bin the student's sigma into this many equal-width bins on [0, 1].
@@ -64,7 +66,7 @@ NUM_SIGMA_BINS = 5
 
 
 def parse_clean_route_config(clean_route_config):
-    """Validate four required clean-route settings and optional KL schedule."""
+    """Validate clean-route settings, optional KL scheduling and reduction."""
     if clean_route_config is None:
         raise ValueError(
             "ProMoE_TC_B_clean_route needs DiT_*_config.clean_route_config with keys "
@@ -72,7 +74,10 @@ def parse_clean_route_config(clean_route_config):
         )
     config = dict(clean_route_config)
     missing = [key for key in CLEAN_ROUTE_CONFIG_KEYS if key not in config]
-    unknown = sorted(set(config) - set(CLEAN_ROUTE_CONFIG_KEYS) - set(CLEAN_ROUTE_SCHEDULE_KEYS))
+    unknown = sorted(
+        set(config) - set(CLEAN_ROUTE_CONFIG_KEYS) - set(CLEAN_ROUTE_SCHEDULE_KEYS)
+        - set(CLEAN_ROUTE_OPTIONAL_KEYS)
+    )
     if missing or unknown:
         raise ValueError(f"clean_route_config: missing keys {missing}, unknown keys {unknown}")
 
@@ -88,6 +93,12 @@ def parse_clean_route_config(clean_route_config):
     align_temperature = float(config["align_temperature"])
     if not (math.isfinite(align_temperature) and align_temperature > 0.0):
         raise ValueError("clean_route_config.align_temperature must be a finite value > 0")
+    align_block_reduction = config.get("align_block_reduction", "sum")
+    if not isinstance(align_block_reduction, str) or align_block_reduction not in ALIGN_BLOCK_REDUCTIONS:
+        raise ValueError(
+            "clean_route_config.align_block_reduction must be one of "
+            f"{ALIGN_BLOCK_REDUCTIONS} and must be a string"
+        )
     schedule = {key: config.get(key, 0) for key in CLEAN_ROUTE_SCHEDULE_KEYS}
     for key, value in schedule.items():
         if type(value) is not int or value < 0:
@@ -97,6 +108,7 @@ def parse_clean_route_config(clean_route_config):
         "teacher_sigma_ratio": teacher_sigma_ratio,
         "align_lam": align_lam,
         "align_temperature": align_temperature,
+        "align_block_reduction": align_block_reduction,
         **schedule,
     }
 
@@ -146,6 +158,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self.align_lam = 0.0
         self.align_scale = 1.0
         self.align_temperature = 1.0
+        self.align_block_reduction = "sum"
+        self.align_block_count = 1
         # Analysis only: keep the float32 cosines of both passes.
         self.keep_cosines = False
         self._phase = None
@@ -154,10 +168,19 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self._router_output = None
         self.reset_clean_route_stats()
 
-    def configure_clean_route(self, contrastive_source, align_lam, align_temperature):
+    def configure_clean_route(
+        self, contrastive_source, align_lam, align_temperature,
+        align_block_reduction="sum", align_block_count=1,
+    ):
         self.contrastive_source = contrastive_source
         self.align_lam = float(align_lam)
         self.align_temperature = float(align_temperature)
+        if align_block_reduction not in ALIGN_BLOCK_REDUCTIONS:
+            raise ValueError(f"unknown clean_route block reduction {align_block_reduction!r}")
+        if type(align_block_count) is not int or align_block_count < 1:
+            raise ValueError("clean_route block count must be a positive integer")
+        self.align_block_reduction = align_block_reduction
+        self.align_block_count = align_block_count
 
     def set_phase(self, phase, sample_sigma=None):
         """Enter ``teacher``/``student``, or return to the conference block (``None``)."""
@@ -273,6 +296,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         num_tokens = cosines.shape[0]
         zero = torch.zeros((), device=device)
         align_weight = self.align_lam * self.align_scale
+        if self.align_block_reduction == "mean":
+            align_weight = align_weight / self.align_block_count
         self.last_align_weight = zero.new_tensor(align_weight)
 
         if num_tokens == 0:
@@ -470,7 +495,8 @@ class DiT(nn.Module):
         self.align_warmup_steps = settings["align_warmup_steps"]
         for block in self.moe_blocks():
             block.configure_clean_route(
-                settings["contrastive_source"], settings["align_lam"], settings["align_temperature"]
+                settings["contrastive_source"], settings["align_lam"], settings["align_temperature"],
+                settings["align_block_reduction"], len(self.moe_blocks()),
             )
         self.is_clean_route_model = True
 

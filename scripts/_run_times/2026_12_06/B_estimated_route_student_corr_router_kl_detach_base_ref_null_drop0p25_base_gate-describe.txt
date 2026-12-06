@@ -1,0 +1,10 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate.yaml
+基线 / Baseline: ProMoE-TC estimated-clean teacher、detach-base KL、null-class 参考概率 0.25 的父实验。
+直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core change:
+仅设置 `corr_router_config.gate_score_source: base`。专家仍按 `s + delta` 选择，MoE FFN 输出门控改用被选专家的原始余弦 `s[topk_idx]`。组合模型的 KL 仍按 `s.detach() + delta` 训练矫正器，routing contrastive 分组与参考生成保持父实验设置。
+
+训练与评估 / Training and evaluation:
+四卡、seed 0、global batch 256、lr 1e-4、workers 16，从零训练到 300K。CFG 1.0/1.5 各采样 50K、250 步；两档 FID 严格低于 30.86/9.73 后续训自身至 500K 并复评。采样使用 `corr_reference_velocity: cfg`。

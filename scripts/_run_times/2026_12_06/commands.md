@@ -1,0 +1,6 @@
+| 实验描述 | git分支 | 启动命令 | 输出位置 |
+|---|---|---|---|
+| KL 按 6 个 MoE block 数标准化为块均值，300K 双 FID 严格达标后续训自身至 500K（4 卡） | repa | bash scripts/_run_times/2026_12_06/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_kl_block_mean.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_kl_block_mean/ |
+| 训练预测参考图时关闭 RoutingCorrector，300K 双 FID 严格达标后续训自身至 500K（4 卡） | repa | bash scripts/_run_times/2026_12_06/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr/ |
+| MoE FFN 门控使用被选专家原始余弦，300K 双 FID 严格达标后续训自身至 500K（4 卡） | repa | bash scripts/_run_times/2026_12_06/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate/ |
+| 参考时间输入改为连续相对步距的对数正余弦编码，300K 双 FID 严格达标后续训自身至 500K（4 卡） | repa | bash scripts/_run_times/2026_12_06/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap/ |
