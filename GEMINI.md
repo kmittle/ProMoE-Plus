@@ -37,14 +37,14 @@
    - All `corr_router` sampling configs must explicitly set `corr_reference_velocity: cfg`.
    - Generate dated wrappers with `scripts/_run_times/new_run.sh --script ... --gpus N --date YYYY_MM_DD` (`--dry-run` first; auto GPU claiming, no slot prefixes). Keep `<date>/commands.md` (table only, plain cells, no title/backticks) and adjacent `*-describe.txt` in sync.
 6. **Git, Testing & Codex Collaboration**:
-   - Never commit or push unless explicitly requested; a user "push" request authorizes committing the relevant WIP first. **Never use `git add -A` or `git add .`** — always stage explicit paths (keep local untracked files such as `inspection-report.md` out of commits unless asked).
+   - Never commit or push unless explicitly requested; a user "push" request authorizes committing the relevant WIP first. **Never use `git add -A` or `git add .`** — always stage explicit paths (keep unrelated local untracked files out of commits unless asked).
    - Local CPU unit-test runner:
      ```bash
      CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
        /home/bycao/miniforge3/envs/promoe/bin/python -B -m unittest test.<module> -v
      ```
      Permanent tests live in top-level `test/` (which has `__init__.py`). Clean up any temporary smoke artifacts immediately.
-   - When delegating to Codex in `tmux`: **explicitly specify `$check 1`** (single clean round, avoiding default 2-round over-checking), forbid `git commit/push` unless authorized, forbid touching `inspection-report.md`, and forbid launching GPU jobs. **After Codex finishes any experiment implementation and `$check 1`, always perform an independent fast verification pass** (core code diff, YAML single-variable purity, `check_output_dir.py`, `bash -n`, and CPU unit tests) before reporting ready or pushing.
+   - When delegating to Codex in `tmux`: **explicitly specify `$check 1`** (single clean round, avoiding default 2-round over-checking), forbid `git commit/push` unless authorized, and forbid launching GPU jobs. **After Codex finishes any experiment implementation and `$check 1`, always perform an independent fast verification pass** (core code diff, YAML single-variable purity, `check_output_dir.py`, `bash -n`, and CPU unit tests) before reporting ready or pushing.
 7. **Response Formatting Preference**:
    - **打印表格时，不同行之间必须用横线隔开**（在回复/终端输出表格时使用带行分隔横线的网格表格，如 `---+---` 或 box-drawing 框线逐行分隔，避免多行连在一起难对齐；仓库内维护的标准 GFM 文件如 `commands.md` 仍保持原有标准 Markdown 表格语法不变）。
 
@@ -162,5 +162,5 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 - `doc/design-todo.md` — Maintained Chinese roadmap and per-batch experiment contracts (read top sections first).
 - `CLAUDE.md` — Full historical architecture encyclopedia (all ~25 variant families, REPA/MoS conventions, skills reference).
 - `AGENTS.md` — Legacy repo rules & early experiment policies (78 KB; exceeds 24 KB rule limit so tail is truncated in Antigravity).
-- `inspection-report.md` — Local untracked audit report of all 2026-10-01 to 2026-12-03 logs and mainline code.
+- `_previous_results/inspection-report.md` — Archived audit report of all 2026-10-01 to 2026-12-03 logs and mainline code.
 - `.agents/skills/` — Active workflow skills (`check`, `new-experiment`, `rerun-experiment`, `describe-experiment`, `command-table`).
