@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p35_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p35.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 与路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25（null-class 概率 0.25）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 原实验续训 / Same-run resume。12 月 6 日入口固定 PROMOE_RESUME=1、PROMOE_PIN_RESUME_CHECKPOINT=0，4 卡续跑 2026_12_03 同桶实验。300K 训练与双档采样均已完成（ckpt_step_300000.pth 已保存，CFG 1.0/1.5 均 50,176/50,000，中断在 OpenAI 评估前）。需要续训时，脚本通过 scripts/_resume_checkpoint_step.py 从 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p35/checkpoints/ 选取当前阶段内步数最高的非空 checkpoint 并锁定加载；若后续在 300K 之后再次中断，复跑同一入口会自动跳过 300K 阶段并锁定 300K..500K 内最新非空 checkpoint。latent 默认沿用 /mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz。
+2. 估计干净图 teacher与 null-class 参考 / Estimated teacher with null-class references。保留 KL detach-base，学生以 0.35 概率在同一 x_prev 上用 UNCOND_LABEL=1000 速度生成参考并保留 sigma_ref，当前 t=1000 优先置零；teacher 在 t=0 读取 conditional 估计。
+3. 阶段 / Stages。跳过已保存的 300K 训练与完整采样批次，补齐 300K OpenAI 双档评估；两档 FID 分别严格低于 30.86 和 9.73 后，锁定 ckpt_step_300000.pth 续训至 500K 并评估。若进入 500K 阶段或复跑续训，入口始终复核 300K 指标。评估使用默认首步路由与 CFG 融合参考、250 步采样，CFG 1.0 和 1.5 各采 50K 张。

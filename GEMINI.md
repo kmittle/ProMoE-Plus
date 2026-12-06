@@ -1,6 +1,6 @@
 # GEMINI.md — ProMoE-Plus Project Context & Operating Rules
 
-> **Scope & Size Note**: This file is the concise, always-loaded source of truth for Gemini / Antigravity sessions (kept well under the 24 KB per-file rule cap so it is never truncated, unlike the larger historical `AGENTS.md` / `CLAUDE.md`). Synced to branch `repa` at commit `bfb6212` (2026-12-06). For encyclopedic historical variant details, consult `CLAUDE.md` and `doc/design-todo.md` on demand.
+> **Scope & Size Note**: This file is the concise, always-loaded source of truth for Gemini / Antigravity sessions (kept well under the 24 KB per-file rule cap so it is never truncated, unlike the larger historical `AGENTS.md` / `CLAUDE.md`). Synced to branch `repa` after `58cfbcb` (2026-12-06). For encyclopedic historical variant details, consult `CLAUDE.md` and `doc/design-todo.md` on demand.
 
 ---
 
@@ -84,13 +84,13 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 | `reference_embed` | `x_embedder(reference_x0) + pos_embed` (if `use_reference_dwconv=True`: `patch_ref + zero_init_dwconv3(patch_ref) + pos_embed`) | `(tokens, D)` | Yes (`dw_out` trainable) |
 | `scores` | Raw prototype cosine similarities `cos_sim` | `(tokens, E)` | Yes |
 | `condition` | DiT conditioning `c = t_embedder(σ * 1000) + y_embedder(label)` (`label`: ImageNet class index `0..999`, uncond `1000`) | `(N, D)` | Yes |
-| `reference_sigma_embed` | `t_embedder(σ_ref * 1000)` — **no explicit Δσ = σ_ref - σ input today** | `(N, D)` | Yes |
+| `reference_sigma_embed` | `t_embedder(σ_ref * 1000)` in default `sigma_ref` mode (no explicit Δσ); opt-in `reference_time_mode="log_gap"` replaces it with a fixed 66-d sinusoidal encoding of `u = log1p(1000 * Δσ)` | `(N, D)` / `(N, 66)` | Yes |
 | `hidden_tokens` *(optional)* | Current MoE block's conditional input `hidden_states` (`use_token_input=True` only) | `(tokens, D)` | Yes |
 
 - **Hidden & output**:
   `hidden = reference_proj(ref) + score_proj(s) + condition_proj(c) + reference_sigma_proj(t_ref) [+ token_proj(h)]`
   `raw_delta = out(SiLU(hidden))`
-- **Optional output constraints (`2026_12_04` batch, computed in fp32; fp64 fallback for extreme bounds)**:
+- **Optional output constraints (computed in fp32; fp64 fallback for extreme bounds)**:
   1. `delta_bound = B`: `delta = B * tanh(raw_delta / B)`
   2. `delta_zero_mean = True`: `delta = delta - delta.mean(dim=-1, keepdim=True)` (theoretical post-centering bound `2B(1 - 1/E)`)
 - **Routing & gate**: `topk_scores, topk_idx = topk(cos_sim + delta, k=1)` with `router_weight_mode: identity`. Default `gate_score_source: "corrected"` weights FFN by `topk_scores`; opt-in `gate_score_source: "base"` (combo-only) weights FFN by `cos_sim.gather(1, topk_idx)` so FM gradients do not flow through `delta` while KL on `sg(s) + delta` still trains the corrector.
@@ -123,21 +123,20 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 
 ### Active / Queued Batches
 
-1. **`2026_12_03` (`scripts/_run_times/2026_12_03/commands.md`) — 8 training runs (on remote cluster, paused near 300K eval as of 2026-12-06, resumable via `PROMOE_RESUME=1`)**:
-   - `clean + null_class` at `0.1 / 0.25 / 0.35 / 0.5 / 0.75` vs `estimated + null_class` at `0.35 / 0.5 / 0.75` (all `detach_base=True`).
+1. **`2026_12_03` (`scripts/_run_times/2026_12_03/commands.md`) — 8 training runs interrupted by GPU expiry (resumable via the 8 `*_resume.sh` wrappers in `scripts/_run_times/2026_12_06/commands.md`)**:
+   - `clean + null_class` at `0.1 / 0.25 / 0.35 / 0.5 / 0.75` vs `estimated + null_class` at `0.35 / 0.5 / 0.75` (all `detach_base=True`). Six runs finished 300K training (`ckpt_step_300000.pth` saved) and stopped mid-sampling/pre-eval; two stopped before 300K (`clean drop0p35` at 298,090; `est drop0p75` at 286,110; latest ckpt `250,000`). All 8 resume wrappers export `PROMOE_RESUME=1` and `PROMOE_PIN_RESUME_CHECKPOINT=0`.
    - 300K training logs showed `gate_neg_frac` `8.3%–14.4%` and severe load skew on `clean + null` (`s_max = 0.408–0.480`) vs healthier `est + null` (`0.272–0.297`).
-2. **`2026_12_04` (`scripts/_run_times/2026_12_04/commands.md`) — 4 runs implemented & pushed on `origin/repa`, awaiting GPU launch**:
-   - Designed on 2026-12-03 specifically to address **negative top-1 gates / unbounded delta drift** (via `α * tanh(delta / α)` then zero-mean centering) and **corrector input capacity**, anchored on `11_25` SOTA (`est + detach_base + null 0.25`, `18.88 / 5.01`):
-     1. `..._delta_tanh1_zm` (`delta_bound: 1.0`, `delta_zero_mean: true`) — compares vs Parent
-     2. `..._delta_tanh2_zm` (`delta_bound: 2.0`, `delta_zero_mean: true`) — compares vs Parent, and serves as direct control for #3 and #4
-     3. `..._delta_tanh2_zm_ref_dwconv3` (#2 + `use_reference_dwconv: true`)
-     4. `..._delta_tanh2_zm_token_input` (#2 + `use_token_input: true`)
-3. **`2026_12_06` (`scripts/_run_times/2026_12_06/commands.md`) — 4 strict single-variable ablations on `11_25` SOTA (`est + detach_base + null 0.25`, `18.88 / 5.01`), awaiting GPU launch**:
-   - Each adds **exactly one** opt-in key relative to the parent YAML (never combined with each other or with `2026_12_04` flags; sampling unchanged):
+2. **`2026_12_06` (`scripts/_run_times/2026_12_06/commands.md`) — 8 new runs (anchored on `11_25` SOTA `18.88 / 5.01`) + 8 `2026_12_03` `*_resume.sh` wrappers, awaiting GPU launch** (merges former `2026_12_04` 4 runs + `2026_12_06` 4 runs + 8 resumes):
+   - **Group A — 4 strict single-variable ablations** (each adds **exactly one** opt-in key relative to the parent YAML; never combined with each other or with Group B; sampling unchanged):
      1. `..._kl_block_mean` (`clean_route_config.align_block_reduction: mean`)
      2. `..._ref_vel_no_corr` (`corr_router_config.reference_velocity_use_corrector: false`)
      3. `..._base_gate` (`corr_router_config.gate_score_source: base`)
      4. `..._log_gap` (`corr_router_config.reference_time_mode: log_gap`)
+   - **Group B — 4 output-constraint & input-capacity ablations** (originally designed 2026-12-03/04 specifically to address **negative top-1 gates / unbounded delta drift** via `α * tanh(delta / α)` + zero-mean centering and **corrector input capacity**):
+     5. `..._delta_tanh1_zm` (`delta_bound: 1.0`, `delta_zero_mean: true`) — compares vs Parent
+     6. `..._delta_tanh2_zm` (`delta_bound: 2.0`, `delta_zero_mean: true`) — compares vs Parent, and serves as direct control for #7 and #8
+     7. `..._delta_tanh2_zm_ref_dwconv3` (#6 + `use_reference_dwconv: true`)
+     8. `..._delta_tanh2_zm_token_input` (#6 + `use_token_input: true`)
 
 ---
 
@@ -145,15 +144,15 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 
 - **Fixed / Queued as `2026_12_06` Ablations**:
   - `AddAuxiliaryLoss` ignoring `grad_mix` & `GradScaler` → **fixed in `bfb6212`** (`models/auxiliary_loss.py` + 60 models + 4 training scripts + tests).
-  - KL block-mean normalization, `_reference_velocity` pure base routing (`reference=None`), base-cosine FFN gating (`gate_score_source: base`), and continuous 66-d `log_gap` step-gap encoding → **implemented & queued in `2026_12_06`**.
+  - KL block-mean normalization, `_reference_velocity` pure base routing (`reference=None`), base-cosine FFN gating (`gate_score_source: base`), continuous 66-d `log_gap` step-gap encoding, and bounded zero-mean `delta` + corrector input ablations → **implemented & queued in `2026_12_06`** (8 new runs + 8 `2026_12_03` resumes).
+  - P2-1 training diagnostics logging blind spots → **fixed** (`grad_norm_preclip`, detached `clean_route_total_loss`, `corr_router_{delta_mean,delta_abs_max,gate_min,gate_max,gate_neg_frac_s0..4,gate_neg_frac_b0..13,switch_cond_ref,switch_null_ref}`, `clean_route_{student_active_experts,student_min_active_experts,student_max_share_b0..13}`, global token-weighted `clean_route_gate_mean`).
 - **Closed / Low-Priority**:
   - `zero_reference_at_t1000: true` is dead code under continuous `logit_normal(0, 1)` ($P \approx 1.9 \times 10^{-62}$, 0 hits across 14 runs), **but** `skip_step0_500k` confirmed step-0 zero-ref causes no practical B-scale gap → low harm, clean up opportunistically.
 - **Remaining Open High-Value Items**:
-  1. **`align_detach_base=True` load skew**: `clean + null` hits `s_max = 0.41–0.48` while `rc_loss` saturates at `0.0001` and skips zero-token experts (`compute_routing_contrastive_loss` in `models_ProMoE_TC.py:305`). Inspect `2026_12_03` / `12_04` / `12_06` results and ablate decoupling `rc_loss` grouping back to `argmax(s)` or DeepSeek Loss-Free `expert_bias`.
+  1. **`align_detach_base=True` load skew**: `clean + null` hits `s_max = 0.41–0.48` while `rc_loss` saturates at `0.0001` and skips zero-token experts (`compute_routing_contrastive_loss` in `models_ProMoE_TC.py:305`). Inspect `2026_12_03` / `2026_12_06` results and ablate decoupling `rc_loss` grouping back to `argmax(s)` or DeepSeek Loss-Free `expert_bias`.
   2. **`reference_embed` normalization**: `x_embedder(reference_x0) + pos_embed` enters `reference_proj` with no `LayerNorm`; single-variable `LayerNorm` ablation is low-cost and helpful for high-noise outliers / L/XL scale-up.
-  3. **Negative top-1 gates & `identity` gate amplification**: Compare `2026_12_04` (`delta_tanh1_zm / delta_tanh2_zm`) vs `2026_12_06` (`base_gate`); if neither eliminates negative gates without hurting FID, explore bounded non-negative gates (`clamp_min(0)` / `sigmoid`) preserving FM gradient.
-  4. **Logging blind spots**: `total_loss ≡ mse_loss`, pre-clip `grad_norm` computed and discarded for non-regcombo models, missing signed `delta_mean` / `delta_abs_max` / per-block `gate_neg_frac_b*` / `active_experts` / separate `null_ref` switch rate.
-  5. **Prerequisites before rerunning L / XL scale-up**: Must use `align_detach_base: true` + `null_class` + winners from `12_04` / `12_06` (bounded/decoupled gate + KL block mean + clean `_reference_velocity`).
+  3. **Negative top-1 gates & `identity` gate amplification**: Compare `2026_12_06` Group B (`delta_tanh1_zm / delta_tanh2_zm`) vs Group A (`base_gate`); if neither eliminates negative gates without hurting FID, explore bounded non-negative gates (`clamp_min(0)` / `sigmoid`) preserving FM gradient.
+  4. **Prerequisites before rerunning L / XL scale-up**: Must use `align_detach_base: true` + `null_class` + winners from `2026_12_06` (bounded/decoupled gate + KL block mean + clean `_reference_velocity`).
 
 ---
 

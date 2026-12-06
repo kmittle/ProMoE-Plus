@@ -1,6 +1,6 @@
 实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm_ref_dwconv3
 model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm_ref_dwconv3.yaml
-基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 和路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 和路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm（共同父配置 B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25）。
 
 核心改动 / Core changes（相对基线，重点优先）:
 1. 输出约束 / Delta transform。delta_bound=2.0 先对每个专家的修正量做 B×tanh(delta/B)，delta_zero_mean 再减去该 token 的专家均值。B 约束 tanh 阶段，中心化后的理论绝对上限为 2B(1−1/E)，E 为 routed expert 数。
