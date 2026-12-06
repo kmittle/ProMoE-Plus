@@ -32,6 +32,7 @@ from torch.nn.utils import clip_grad_norm_
 os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
 
 from config import cfg
+from models.auxiliary_loss import backward_with_auxiliary_loss
 from models.models_ProMoE_TC_group_align import DiT as ProMoE_TC_group_align
 from models.models_ProMoE_TC_group_align_proj import DiT as ProMoE_TC_group_align_proj
 
@@ -645,7 +646,7 @@ def worker(gpu, cfg):
         accum_loss_dict = accumulate_loss_dict(accum_loss_dict, loss_dict)
         accum_steps += 1
 
-        scaler.scale(loss / cfg.grad_mix).backward()
+        backward_with_auxiliary_loss(loss, scaler, cfg.grad_mix)
         if accum_steps < cfg.grad_mix:
             continue
 

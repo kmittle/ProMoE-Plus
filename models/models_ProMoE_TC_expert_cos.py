@@ -47,6 +47,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import PatchEmbed
 
+from .auxiliary_loss import AddAuxiliaryLoss
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
@@ -54,26 +55,6 @@ from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbed
 #################################################################################
 #                                 ProMoE Layer                                  #
 #################################################################################
-class AddAuxiliaryLoss(torch.autograd.Function):
-    """
-    The trick function of adding auxiliary (aux) loss,
-    which includes the gradient of the aux loss in backward.
-    """
-    @staticmethod
-    def forward(ctx, x, loss):
-        assert loss.numel() == 1
-        ctx.dtype = loss.dtype
-        ctx.required_aux_loss = loss.requires_grad
-        return x
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_loss = None
-        if ctx.required_aux_loss:
-            grad_loss = torch.ones(1, dtype=ctx.dtype, device=grad_output.device)
-        return grad_output, grad_loss
-
-
 class SparseMoeBlock(ConferenceSparseMoeBlock):
     """Conference MoE block plus a cosine penalty on the pooled expert outputs."""
 

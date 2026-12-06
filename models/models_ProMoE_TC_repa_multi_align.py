@@ -1,9 +1,8 @@
-from contextlib import contextmanager
-
 import torch
 import torch.nn as nn
 from timm.models.vision_transformer import PatchEmbed
 import torch.nn.functional as F
+from .auxiliary_loss import AddAuxiliaryLoss, suppress_auxiliary_loss_backward
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
 
@@ -137,42 +136,6 @@ class AlignCoefficientPredictor(nn.Module):
 #################################################################################
 #                                ProMoE Layer                                  #
 #################################################################################
-_AUXILIARY_LOSS_BACKWARD_SUPPRESSION_DEPTH = 0
-
-
-@contextmanager
-def suppress_auxiliary_loss_backward():
-    """Temporarily pass gradients through without injecting auxiliary losses."""
-    global _AUXILIARY_LOSS_BACKWARD_SUPPRESSION_DEPTH
-    _AUXILIARY_LOSS_BACKWARD_SUPPRESSION_DEPTH += 1
-    try:
-        yield
-    finally:
-        _AUXILIARY_LOSS_BACKWARD_SUPPRESSION_DEPTH -= 1
-
-
-class AddAuxiliaryLoss(torch.autograd.Function):
-    """
-    The trick function of adding auxiliary (aux) loss,
-    which includes the gradient of the aux loss during backpropagation.
-    """
-    @staticmethod
-    def forward(ctx, x, loss):
-        assert loss.numel() == 1
-        ctx.dtype = loss.dtype
-        ctx.required_aux_loss = loss.requires_grad
-        return x
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_loss = None
-        if (
-            ctx.required_aux_loss
-            and _AUXILIARY_LOSS_BACKWARD_SUPPRESSION_DEPTH == 0
-        ):
-            grad_loss = torch.ones(1, dtype=ctx.dtype, device=grad_output.device)
-        return grad_output, grad_loss
-
 class SparseMoeBlock(nn.Module):
     def __init__(
         self,

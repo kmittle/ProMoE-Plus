@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import math
 from timm.models.vision_transformer import PatchEmbed
+from .auxiliary_loss import AddAuxiliaryLoss
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, Mlp
 from .modules import MoeMLP_DiffMoE as MoeMLP
 
@@ -73,26 +74,6 @@ class MoEGate(nn.Module):
         else:
             aux_loss = None
         return topk_idx, topk_weight, aux_loss
-
-
-class AddAuxiliaryLoss(torch.autograd.Function):
-    """
-    The trick function of adding auxiliary (aux) loss, 
-    which includes the gradient of the aux loss during backpropagation.
-    """
-    @staticmethod
-    def forward(ctx, x, loss):
-        assert loss.numel() == 1
-        ctx.dtype = loss.dtype
-        ctx.required_aux_loss = loss.requires_grad
-        return x
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_loss = None
-        if ctx.required_aux_loss:
-            grad_loss = torch.ones(1, dtype=ctx.dtype, device=grad_output.device)
-        return grad_output, grad_loss
 
 
 class SparseMoEBlock(nn.Module):
