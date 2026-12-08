@@ -3,6 +3,7 @@ import torch.nn as nn
 from timm.models.vision_transformer import PatchEmbed
 import torch.nn.functional as F
 from .auxiliary_loss import AddAuxiliaryLoss, suppress_auxiliary_loss_backward
+from .moe_grouped_gemm import can_use_grouped_gemm, grouped_moe_mlp_forward
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 from .phase_metric import PhaseConditionedRoutingMetric
 
@@ -220,24 +221,38 @@ class SparseMoeBlock(nn.Module):
         flat_indices = expert_indices.view(-1, self.top_k)
         total_tokens = batch_size * seq_len
         
-        final_output = torch.zeros(total_tokens, hidden_dim, device=hidden_states.device)
-        
         ### process routed experts and unconditional expert
-        for expert_id in range(self.num_experts):
-            expert_mask = (flat_indices == expert_id).any(dim=1)
-            token_ids = torch.where(expert_mask)[0]
-            if token_ids.numel() > 0:
-                expert_input = flat_input[token_ids]
-                expert_weight_mask = (flat_indices[token_ids] == expert_id)
-                expert_weights = flat_weights[token_ids] * expert_weight_mask.float()
-                combined_weights = expert_weights.sum(dim=1)
-                expert_output = self.experts[expert_id](expert_input)
-                weighted_output = expert_output * combined_weights.unsqueeze(1)
-                final_output.index_add_(0, token_ids, weighted_output)
-            else:
-                dummy_input = torch.zeros(1, hidden_dim, device=hidden_states.device)
-                dummy_output = self.experts[expert_id](dummy_input).float()
-                final_output[0] += dummy_output[0] * 0
+        use_grouped, grouped_cap = can_use_grouped_gemm(self.experts, hidden_states)
+        if use_grouped and grouped_cap is not None:
+            final_output = grouped_moe_mlp_forward(
+                self.experts,
+                flat_input,
+                flat_indices,
+                flat_weights,
+                top_k=self.top_k,
+                grouped_mm_fn=grouped_cap.op,
+                pass_out_dtype=grouped_cap.pass_out_dtype,
+                contiguous_b=grouped_cap.contiguous_b,
+                align=grouped_cap.align,
+                compute_dtype=torch.bfloat16,
+            )
+        else:
+            final_output = torch.zeros(total_tokens, hidden_dim, device=hidden_states.device)
+            for expert_id in range(self.num_experts):
+                expert_mask = (flat_indices == expert_id).any(dim=1)
+                token_ids = torch.where(expert_mask)[0]
+                if token_ids.numel() > 0:
+                    expert_input = flat_input[token_ids]
+                    expert_weight_mask = (flat_indices[token_ids] == expert_id)
+                    expert_weights = flat_weights[token_ids] * expert_weight_mask.float()
+                    combined_weights = expert_weights.sum(dim=1)
+                    expert_output = self.experts[expert_id](expert_input)
+                    weighted_output = expert_output * combined_weights.unsqueeze(1)
+                    final_output.index_add_(0, token_ids, weighted_output)
+                else:
+                    dummy_input = torch.zeros(1, hidden_dim, device=hidden_states.device)
+                    dummy_output = self.experts[expert_id](dummy_input).float()
+                    final_output[0] += dummy_output[0] * 0
         
         final_output = final_output.view(batch_size, seq_len, hidden_dim)
         

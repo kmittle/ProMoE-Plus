@@ -198,6 +198,9 @@ cfg.ECDiT_L_E8_config = {
 # ---------------------------Training Settings---------------------------------
 ### train
 cfg.use_pre_latents = False
+cfg.latent_ram_cache = True
+cfg.latent_ram_cache_dir = None
+cfg.moe_grouped_gemm = True
 cfg.resume_checkpoint = False
 cfg.use_gradient_checkpointing = False
 

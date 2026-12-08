@@ -29,6 +29,7 @@ import operator
 import hashlib
 import numbers
 import platform
+import stat as stat_mod
 import subprocess
 import sys
 import uuid
@@ -53,7 +54,22 @@ from research_on_expert_learning_signal_balance.git_provenance import (
 os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
 
 from config import cfg
+from hw_monitor import (
+    TrainingHardwareMonitor,
+    calibrate_step_flops_per_gpu,
+    detect_gpu_peak_tflops,
+    format_hw_metrics,
+    infer_model_input_spec,
+    is_hw_monitor_enabled,
+    write_hw_metrics_to_tensorboard,
+)
+from latent_ram_cache import SharedLatentRamCache, resolve_latent_ram_cache_settings
 from models.auxiliary_loss import backward_with_auxiliary_loss
+from models.moe_grouped_gemm import (
+    probe_grouped_mm_support,
+    resolve_moe_grouped_gemm_enabled,
+    set_moe_grouped_gemm_enabled,
+)
 from models.models_DiT import DiT as DiT
 from models.models_TCDiT import DiT as TCDiT
 from models.models_ECDiT import DiT as ECDiT
@@ -741,11 +757,43 @@ class LatentFolder(Dataset):
     Both layouts contain the same 8-channel VAE distribution parameters.
     """
 
+    ram_cache = None
+
     def __init__(self, latent_dir, cfg=None):
         self.latent_dir = latent_dir
         self.CACHE_FILE = 'preprocess/latent_paths_cache.txt'
+        self._latent_file_stats = None
         self.latent_paths = self._load_or_generate_latent_paths()
+        file_stats = self._latent_file_stats
+        self._latent_file_stats = None
         self.class_to_idx = self._get_class_to_idx()
+        self.ram_cache = None
+        ram_cache_enabled, ram_cache_root = resolve_latent_ram_cache_settings(cfg)
+        if ram_cache_enabled and self.latent_paths:
+            self.ram_cache = SharedLatentRamCache.open_or_create(
+                self.latent_dir,
+                self.latent_paths,
+                ram_cache_root,
+                file_stats=file_stats,
+            )
+            if self.ram_cache is not None:
+                total_gib = (
+                    self.ram_cache.total_data_nbytes + self.ram_cache.total_state_nbytes
+                ) / (1024 ** 3)
+                logging.info(
+                    "Latent RAM cache ENABLED: dir=%s samples=%d shape=%s dtype=%s "
+                    "max_size=%.2fGiB prewarmed=%d/%d (reused=%s)",
+                    self.ram_cache.cache_dir,
+                    self.ram_cache.num_samples,
+                    self.ram_cache.sample_shape,
+                    self.ram_cache.dtype_str,
+                    total_gib,
+                    self.ram_cache.initial_cached,
+                    self.ram_cache.num_samples,
+                    self.ram_cache.reused_existing,
+                )
+        elif not ram_cache_enabled:
+            logging.info("Latent RAM cache DISABLED (reading .latent.npz directly).")
 
     def _get_class_to_idx(self):
         observed_class_names = {
@@ -772,24 +820,28 @@ class LatentFolder(Dataset):
             root = Path(self.latent_dir).resolve()
             cache_valid = bool(latent_paths)
             resolved_paths = []
+            resolved_stats = []
             seen_paths = set()
             for cached_path in latent_paths:
                 try:
                     resolved = Path(cached_path).resolve()
                     resolved.relative_to(root)
+                    st = resolved.stat()
                 except (OSError, ValueError):
                     cache_valid = False
                     break
                 if (
                     resolved in seen_paths
                     or resolved.suffixes[-2:] != ['.latent', '.npz']
-                    or not resolved.is_file()
+                    or not stat_mod.S_ISREG(st.st_mode)
                 ):
                     cache_valid = False
                     break
                 seen_paths.add(resolved)
                 resolved_paths.append(str(resolved))
+                resolved_stats.append((int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)))
             if cache_valid and resolved_paths == sorted(resolved_paths):
+                self._latent_file_stats = resolved_stats
                 logging.info(f"****************Loaded latent paths from cache: {self.CACHE_FILE}")
                 return resolved_paths
             logging.info(
@@ -809,14 +861,19 @@ class LatentFolder(Dataset):
         return latent_paths
 
     def _get_latent_paths(self, root_dir):
-        latent_paths = []
+        entries = []
         for entry in os.scandir(root_dir):
             if entry.is_dir(follow_symlinks=False):
                 with os.scandir(entry.path) as sub:
                     for e in sub:
                         if e.is_file(follow_symlinks=False) and e.name.endswith('.latent.npz'):
-                            latent_paths.append(e.path)
-        return sorted(latent_paths)  # deterministic across DDP ranks
+                            st = e.stat(follow_symlinks=False)
+                            entries.append(
+                                (e.path, (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)))
+                            )
+        entries.sort(key=lambda item: item[0])
+        self._latent_file_stats = [item[1] for item in entries]
+        return [item[0] for item in entries]  # deterministic across DDP ranks
 
     def __len__(self):
         return len(self.latent_paths)
@@ -831,10 +888,14 @@ class LatentFolder(Dataset):
             if augmentation_seed is not None
             else bool(torch.rand(1) >= 0.5)
         )
-        latent_key = 'latent_flip' if use_flip else 'latent'
-        # Missing/corrupt latents fail loudly; no silent zero-fill by design.
-        with np.load(latent_path) as npz_data:
-            latent_z_data = np.array(npz_data[latent_key], copy=True)
+        ram_cache = getattr(self, "ram_cache", None)
+        if ram_cache is not None:
+            latent_z_data = ram_cache.get(idx, latent_path, use_flip)
+        else:
+            latent_key = 'latent_flip' if use_flip else 'latent'
+            # Missing/corrupt latents fail loudly; no silent zero-fill by design.
+            with np.load(latent_path) as npz_data:
+                latent_z_data = np.array(npz_data[latent_key], copy=True)
         latent_z = torch.from_numpy(latent_z_data)
         return latent_path, label, latent_z
 
@@ -919,7 +980,7 @@ def setup_logging(output_dir, rank):
         logger.addHandler(file_handler)
 
 
-def format_loss_log(epoch, step, loss_dict):
+def format_loss_log(epoch, step, loss_dict, hw_metrics=None):
     parts = [f"epoch {epoch}-step {step}"]
     for name, value in loss_dict.items():
         if name in {"loss", "total_loss"} or not torch.is_tensor(value):
@@ -927,7 +988,70 @@ def format_loss_log(epoch, step, loss_dict):
         parts.append(f"{name}: {value.item():.4f}")
     if "total_loss" in loss_dict and torch.is_tensor(loss_dict["total_loss"]):
         parts.append(f"total_loss: {loss_dict['total_loss'].item():.4f}")
+    if hw_metrics:
+        hw_str = format_hw_metrics(hw_metrics)
+        if hw_str:
+            parts.append(f"| {hw_str}")
     return " ".join(parts)
+
+
+def _make_flops_calibration_forward(cfg, global_seed, calibration_step):
+    def _forward(raw_model, bs, device):
+        in_ch, height, width, num_cls = infer_model_input_spec(raw_model)
+        z = torch.randn(bs, in_ch, 1, height, width, device=device)
+        noise = torch.randn_like(z)
+        target = noise - z
+        sigmas = torch.linspace(0.1, 0.9, bs, device=device).view(bs, 1, 1, 1)
+        t = sigmas.reshape(-1) * float(getattr(cfg, "num_train_timesteps", 1000))
+        y = torch.arange(bs, device=device, dtype=torch.long) % max(1, num_cls)
+        sigma_5d = sigmas.view(bs, 1, 1, 1, 1)
+        noised_z_in = (1.0 - sigma_5d) * z + sigma_5d * noise
+        arg_c = {'context': y, 'use_gradient_checkpointing': False}
+        if cfg.model_name in DENOISING_REGRET_MODELS:
+            arg_c['denoising_target'] = target
+            arg_c['training_step'] = calibration_step
+        if cfg.model_name in ECMIX_MODELS:
+            arg_c['training_step'] = calibration_step
+        if cfg.model_name in EXPERT_COS_MODELS:
+            arg_c['training_step'] = calibration_step
+        if cfg.model_name in DUALREG_MODELS:
+            arg_c['training_step'] = calibration_step
+        if cfg.model_name in CLEAN_ROUTE_MODELS:
+            arg_c['clean_route_z'] = z
+            arg_c['clean_route_noise'] = noise
+            arg_c['clean_route_sigma'] = sigmas
+            arg_c['training_step'] = calibration_step
+        if cfg.model_name in CORR_REFERENCE_MODELS:
+            if cfg.model_name not in CLEAN_ROUTE_MODELS:
+                arg_c['corr_router_z'] = z
+                arg_c['corr_router_noise'] = noise
+            arg_c['corr_router_sigma'] = sigmas
+            arg_c['corr_router_generator'] = _corr_router_generator(
+                global_seed, calibration_step, 0, 0, device
+            )
+        out = raw_model(noised_z_in, t, **arg_c)
+        if cfg.model_name in DENOISING_REGRET_MODELS and isinstance(out, tuple):
+            pred, regret_loss = out
+            if pred.shape[1] != in_ch:
+                pred, _ = pred.chunk(2, dim=1)
+            if pred.ndim == 4:
+                pred = pred.unsqueeze(2)
+            return (pred - target).square().mean() + regret_loss
+        extra_loss = 0
+        if isinstance(out, tuple) and len(out) >= 6 and out[1] == "Capacity_Pred":
+            pred = out[0]
+            _layer_idx_list, ones_list, pred_c_list, cp_weight = out[2:6]
+            bce = nn.BCEWithLogitsLoss()
+            for ones, pred_c in zip(ones_list, pred_c_list):
+                extra_loss = extra_loss + bce(pred_c, ones) * cp_weight
+        else:
+            pred = out[0] if isinstance(out, tuple) else out
+        if pred.shape[1] != in_ch:
+            pred, _ = pred.chunk(2, dim=1)
+        if pred.ndim == 4:
+            pred = pred.unsqueeze(2)
+        return (pred - target).square().mean() + extra_loss
+    return _forward
 
 
 class _KeepOpenEventFileWriter(EventFileWriter):
@@ -3001,6 +3125,13 @@ def worker(gpu, cfg):
     else:
         use_amp = False
 
+    moe_grouped_gemm_enabled = resolve_moe_grouped_gemm_enabled(cfg)
+    set_moe_grouped_gemm_enabled(moe_grouped_gemm_enabled)
+    if moe_grouped_gemm_enabled and use_amp and torch.cuda.is_available():
+        probe_grouped_mm_support(torch.device("cuda", gpu))
+    elif not moe_grouped_gemm_enabled:
+        logging.info("MoE Grouped GEMM DISABLED (using legacy per-expert loop).")
+
     if cfg.rank == 0:
         # A deep queue absorbs the occasional slow buffer flush to network storage.
         writer = KeepOpenSummaryWriter(
@@ -3230,6 +3361,57 @@ def worker(gpu, cfg):
     resumable_batch_sampler.set_start_batch(sampler_batch_offset)
     image_rank_iter = iter(image_dataloader)
 
+    hw_monitor_payload = [None, None]
+    if cfg.rank == 0:
+        try:
+            hw_monitor_payload = [is_hw_monitor_enabled(), None]
+        except Exception as exc:
+            hw_monitor_payload = [None, f"{type(exc).__name__}: {exc}"]
+    if cfg.world_size > 1 and dist.is_available() and dist.is_initialized():
+        dist.broadcast_object_list(hw_monitor_payload, src=0)
+    if hw_monitor_payload[1] is not None:
+        raise ValueError(
+            f"Invalid hardware monitor configuration on rank 0: {hw_monitor_payload[1]}"
+        )
+    hw_monitor_enabled = bool(hw_monitor_payload[0])
+    step_flops_per_gpu = None
+    peak_tflops_per_gpu = None
+    gpu_name = None
+    if hw_monitor_enabled and cfg.rank == 0:
+        peak_tflops_per_gpu, gpu_name = detect_gpu_peak_tflops(
+            device=gpu,
+            param_dtype=cfg.param_dtype,
+            use_amp=use_amp,
+        )
+        step_flops_per_gpu = calibrate_step_flops_per_gpu(
+            model,
+            local_batch_size=cfg.train_batch_size,
+            grad_mix=cfg.grad_mix,
+            param_dtype=cfg.param_dtype,
+            use_amp=use_amp,
+            forward_fn=_make_flops_calibration_forward(cfg, global_seed, step),
+        )
+        logging.info(
+            "Hardware monitor ENABLED: gpu=%s peak_tflops=%s step_tflops_per_gpu=%s "
+            "world_size=%d local_batch=%d grad_mix=%d",
+            gpu_name or "unknown",
+            f"{peak_tflops_per_gpu:.1f}" if peak_tflops_per_gpu is not None else "unknown",
+            f"{step_flops_per_gpu / 1e12:.3f}" if step_flops_per_gpu is not None else "unavailable",
+            cfg.world_size,
+            cfg.train_batch_size,
+            cfg.grad_mix,
+        )
+    hw_monitor = TrainingHardwareMonitor(
+        device=torch.device("cuda", gpu) if torch.cuda.is_available() else torch.device("cpu"),
+        rank=cfg.rank,
+        world_size=cfg.world_size,
+        global_batch_size=cfg.train_batch_size * cfg.world_size * cfg.grad_mix,
+        step_flops_per_gpu=step_flops_per_gpu,
+        peak_tflops_per_gpu=peak_tflops_per_gpu,
+        gpu_name=gpu_name,
+        enabled=hw_monitor_enabled,
+    )
+
     model = DistributedDataParallel(model, device_ids=[gpu])
 
     # Restore only after every restart-only initialization. DataLoader has its
@@ -3270,8 +3452,10 @@ def worker(gpu, cfg):
 
     accum_steps = 0
     accum_loss_dict = None
+    hw_monitor.reset_window()
     while step < cfg.num_steps:
         # read batch
+        t_data_start = time.perf_counter()
         try:
             img_batch = next(image_rank_iter)
         except StopIteration:
@@ -3282,14 +3466,15 @@ def worker(gpu, cfg):
             resumable_batch_sampler.set_start_batch(0)
             image_rank_iter = iter(image_dataloader)
             img_batch = next(image_rank_iter)
+        hw_monitor.record_data_time(time.perf_counter() - t_data_start)
         sampler_batch_offset += 1
         data_batches_seen += 1
 
         if cfg.use_pre_latents:
             rank_img_paths, rank_img_y, rank_img_z = img_batch
-            rank_img_y, rank_img_z = rank_img_y.to(gpu, non_blocking=True), rank_img_z.to(gpu, non_blocking=True)
-            rank_img_z_is_all_zero = torch.all(rank_img_z == 0).item()
+            rank_img_z_is_all_zero = bool(torch.all(rank_img_z == 0))
             assert not rank_img_z_is_all_zero, "error: rank_img_z is all zero"
+            rank_img_y, rank_img_z = rank_img_y.to(gpu, non_blocking=True), rank_img_z.to(gpu, non_blocking=True)
         else:
             rank_images, rank_img_y = img_batch
             rank_images, rank_img_y = rank_images.to(gpu, non_blocking=True), rank_img_y.to(gpu, non_blocking=True)
@@ -3490,22 +3675,6 @@ def worker(gpu, cfg):
             if torch.is_tensor(grad_norm)
             else torch.tensor(float(grad_norm), dtype=torch.float32)
         )
-        if (cfg.model_name in REGCOMBO_MODELS and cfg.rank == 0
-                and step % cfg.log_interval == 0):
-            # The norm before clipping: an expert term that dominates the
-            # update shows here before it shows in the loss.
-            writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
-        if step % cfg.log_interval == 0:
-            logging.info(format_loss_log(epoch, step, logged_loss_dict))
-        if cfg.rank == 0:
-            write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)
-            if step % cfg.log_interval == 0:
-                # lsreg: log realized mean label-smoothing epsilon (for fixed-vs-dynamic deconfounding);
-                # no-op for models whose blocks don't expose last_mean_eps.
-                _ls_eps = [m.last_mean_eps for m in model.module.modules()
-                           if getattr(m, "last_mean_eps", None) is not None]
-                if _ls_eps:
-                    writer.add_scalar('lsreg/mean_eps', float(torch.stack(_ls_eps).mean()), step)
         scaler.step(optimizer)
         scaler.update()
         # Update noise expert as EMA of shared expert (if model supports it)
@@ -3514,7 +3683,33 @@ def worker(gpu, cfg):
         optimizer.zero_grad(set_to_none=True)
         update_ema(model_ema, model.module)
 
+        # Record step completion and log AFTER optimizer step + EMA update so
+        # step-0 AdamW state allocation and EMA warmup never leak into window 1 MFU.
+        hw_monitor.record_step_complete(step, log_interval=cfg.log_interval)
+        hw_metrics = None
+        if step % cfg.log_interval == 0:
+            hw_metrics = hw_monitor.collect_window_metrics(
+                ram_cache=getattr(img_dataset, "ram_cache", None) if cfg.use_pre_latents else None
+            )
+            logging.info(format_loss_log(epoch, step, logged_loss_dict, hw_metrics=hw_metrics))
+        if cfg.rank == 0:
+            if cfg.model_name in REGCOMBO_MODELS and step % cfg.log_interval == 0:
+                # The norm before clipping: an expert term that dominates the
+                # update shows here before it shows in the loss.
+                writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
+            write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)
+            if step % cfg.log_interval == 0:
+                if hw_metrics:
+                    write_hw_metrics_to_tensorboard(writer, hw_metrics, step)
+                # lsreg: log realized mean label-smoothing epsilon (for fixed-vs-dynamic deconfounding);
+                # no-op for models whose blocks don't expose last_mean_eps.
+                _ls_eps = [m.last_mean_eps for m in model.module.modules()
+                           if getattr(m, "last_mean_eps", None) is not None]
+                if _ls_eps:
+                    writer.add_scalar('lsreg/mean_eps', float(torch.stack(_ls_eps).mean()), step)
+
         if step != 0 and step % cfg.save_ckpt_interval == 0:
+            t_ckpt_start = time.perf_counter()
             checkpoint_epoch, checkpoint_offset = _sampler_position(
                 data_batches_seen,
                 batches_per_epoch,
@@ -3540,10 +3735,13 @@ def worker(gpu, cfg):
                 global_seed=global_seed,
                 sampler_contract=sampler_contract,
             )
+            hw_monitor.exclude_elapsed(time.perf_counter() - t_ckpt_start)
 
         accum_steps = 0
         accum_loss_dict = None
         step += 1
+
+    hw_monitor.close()
 
     if cfg.rank == 0:
         logging.info('Congratulations! The training is completed!')
