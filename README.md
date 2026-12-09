@@ -40,6 +40,13 @@ This codebase supports:
 
 ## ⚙️ Preparation
 ### 1. Requirements & Installation
+One-shot idempotent setup (recommended on fresh GPU servers; installs/updates both `promoe` with PyTorch 2.9.1 / CUDA 12.8 / Triton 3.5.1 and `fid_eval` with TensorFlow 2.6.0; auto-targets `/mnt/workspace/yujie/.conda/envs` when `/mnt/workspace/yujie/.conda` is writable, matching `scripts/_python_env.sh`, or `<conda-base>/envs` elsewhere — override with `--envs-dir`):
+```bash
+bash scripts/setup_env.sh                 # both promoe (Py3.10, torch 2.9.1 cu128) + fid_eval (Py3.9)
+# Optional flags: --train-only | --eval-only | --cuda cu126 | --envs-dir <dir> | --pip-index-url <mirror> | --dry-run
+```
+
+Or install the training/sampling environment manually:
 ```bash
 conda create -n promoe python=3.10 -y
 conda activate promoe

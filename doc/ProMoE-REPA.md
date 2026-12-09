@@ -124,7 +124,16 @@ MoS variants route among teacher blocks, making them block-to-block alignment me
 
 ## Environment Setup
 
-### Training / Sampling Environment
+### One-Shot Automated Setup (Recommended)
+
+Sets up or updates both `promoe` (Python 3.10, PyTorch 2.9.1 + CUDA 12.8 + Triton 3.5.1, supporting SM80 A100/A800 Triton Grouped GEMM and SM90/SM100 H100/H800/B200 CUTLASS `torch._grouped_mm`) and `fid_eval` (Python 3.9, TensorFlow 2.6.0). On experiment servers where `/mnt/workspace/yujie/.conda` exists and is writable, it automatically installs to `/mnt/workspace/yujie/.conda/envs/{promoe,fid_eval}` matching `scripts/_python_env.sh`; on other hosts it defaults to `<conda-base>/envs/{promoe,fid_eval}` (override with `--envs-dir`):
+
+```bash
+bash scripts/setup_env.sh
+# Common options: --train-only | --eval-only | --cuda cu126 | --envs-dir <dir> | --pip-index-url <mirror> | --dry-run
+```
+
+### Training / Sampling Environment (Manual)
 
 ```bash
 conda create -n promoe python=3.10 -y
