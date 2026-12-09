@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 与路由对比学习）。直接对照 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25（null-class 概率 0.25、estimated teacher、detach-base KL）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 原实验 A800 加速续训 / Same-run accelerated resume。入口固定 PROMOE_RESUME=1、PROMOE_PIN_RESUME_CHECKPOINT=0，并默认开启 A800 加速栈（PROMOE_MOE_GROUPED_GEMM=1、PROMOE_MOE_GROUPED_GEMM_BACKEND=auto 在 SM80 自动启用无 padding BF16 Triton Grouped GEMM，PROMOE_LATENT_RAM_CACHE=1，PROMOE_HW_MONITOR=1）。启动前自动检查并打印 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap/checkpoints/ 下步数最高的非空 ckpt_step_*.pth，再由 scripts/_resume_checkpoint_step.py 按阶段自动锁定最近 checkpoint 续训。
+2. 连续对数步距编码 / Continuous log-gap time encoding。仅设置 `corr_router_config.reference_time_mode: log_gap`，将矫正器的参考时间输入替换为当前 timestep 与 `sigma_ref` 的连续相对步距对数正余弦 66 维编码；其余设置保持父实验不变。
+3. 阶段与门槛 / Stages and gate。4 卡自动认领空闲 GPU 续训至 300K 并按 `corr_reference_velocity: cfg`、250 步评估 CFG 1.0/1.5（各 50K）；两档 FID 分别严格低于 30.86 和 9.73 后续训自身至 500K 并复评，后续续跑始终复核 300K 指标。
