@@ -66,12 +66,15 @@ class CleanRouteNoReferenceDropoutTests(unittest.TestCase):
         with record_runs(model) as calls, torch.autocast("cpu", dtype=torch.bfloat16):
             output = model(x, t, **h.model_inputs("clean_corr", h.LABELS, z, noise, sigma))
         self.assertTrue(bool(torch.isfinite(output).all()))
-        self.assertEqual([call["grad"] for call in calls], [False, False, False, True])
-        teacher_call, student = calls[2:]
-        self.assertIsNone(teacher_call["reference"])
-        torch.testing.assert_close(teacher_call["x"], z[cond], rtol=0, atol=0)
-        torch.testing.assert_close(teacher_call["t"], torch.zeros_like(t[cond]), rtol=0, atol=0)
-        torch.testing.assert_close(teacher_call["labels"], labels[cond])
+        self.assertEqual([call["grad"] for call in calls], [False, False, True])
+        fused_call, student = calls[1:]
+        teacher_count = int(cond.sum())
+        ref_count = len(fused_call["x"]) - teacher_count
+        self.assertGreater(ref_count, 0)
+        self.assertEqual(len(fused_call["result"]), ref_count)
+        torch.testing.assert_close(fused_call["x"][ref_count:], z[cond], rtol=0, atol=0)
+        torch.testing.assert_close(fused_call["t"][ref_count:], torch.zeros_like(t[cond]), rtol=0, atol=0)
+        torch.testing.assert_close(fused_call["labels"][ref_count:], labels[cond])
         torch.testing.assert_close(student["labels"], labels)
         ref_x0, ref_sigma, has_ref, _ = student["reference"]
         _, previous_sigma = h.expected_draws(0.0, sigma, labels)

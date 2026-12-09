@@ -67,8 +67,13 @@ class RealCleanReferenceDropoutSweepTests(unittest.TestCase):
                 with record_runs(model) as calls, torch.autocast("cpu", dtype=torch.bfloat16):
                     output = model(x, t, **inputs)
                 self.assertTrue(bool(torch.isfinite(output).all()))
-                self.assertEqual([call["grad"] for call in calls], [False, False, False, True])
-                torch.testing.assert_close(calls[2]["x"], z[cond], rtol=0, atol=0)
+                self.assertEqual([call["grad"] for call in calls], [False, False, True])
+                teacher_count = int(cond.sum())
+                ref_count = len(calls[1]["x"]) - teacher_count
+                self.assertGreater(ref_count, 0)
+                self.assertEqual(len(calls[1]["result"]), ref_count)
+                torch.testing.assert_close(calls[1]["x"][ref_count:], z[cond], rtol=0, atol=0)
+                torch.testing.assert_close(calls[1]["t"][ref_count:], torch.zeros_like(t[cond]), rtol=0, atol=0)
                 torch.testing.assert_close(calls[-1]["labels"], labels)
                 reference, reference_sigma, mask, _ = calls[-1]["reference"]
                 keep, previous_sigma = h.expected_draws(prob, sigma, labels, generator_seed=seed)

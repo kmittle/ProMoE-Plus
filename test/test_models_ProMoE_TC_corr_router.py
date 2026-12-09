@@ -296,7 +296,12 @@ class EquivalenceTests(unittest.TestCase):
                     self.assertEqual(set(grads), trainable)
                     self.assertTrue(torch.equal(output, reference_output))
                     for name, grad in reference_grads.items():
-                        self.assertTrue(torch.equal(grads[name], grad), name)
+                        if align_lam == 0.0:
+                            self.assertTrue(torch.equal(grads[name], grad), name)
+                        else:
+                            # Fused ref+teacher batching can pick a different BLAS tile for
+                            # the teacher pass (~1 ULP in FP32); mathematically identical.
+                            torch.testing.assert_close(grads[name], grad, rtol=1e-5, atol=1e-6, msg=name)
 
     def test_eval_forward_matches_the_conference_model(self):
         reference = perturb(build_conference()).eval()
@@ -428,17 +433,21 @@ class SameNoiseReferenceTests(unittest.TestCase):
                 model = self.build(kind)
                 with captured_inputs(model.x_embedder) as patches, captured_inputs(model.t_embedder) as times:
                     train_step(model, kind)
-                # One reference pass (input + empty reference), the optional
-                # clean teacher (input only), and the student (input + reference).
-                self.assertEqual(len(patches), 4 if kind == "corr" else 5)
+                # One reference pass (input + empty reference; for clean_corr the clean
+                # teacher at t=0 is batch-fused into that pass) and the student (input + reference).
+                self.assertEqual(len(patches), 4)
                 self.assertEqual(len(times), len(patches))
-                torch.testing.assert_close(patches[0], previous.squeeze(2), rtol=0, atol=0)
+                ref_count = len(index)
+                torch.testing.assert_close(patches[0][:ref_count], previous.squeeze(2), rtol=0, atol=0)
                 torch.testing.assert_close(patches[1], torch.zeros_like(patches[1]), rtol=0, atol=0)
-                torch.testing.assert_close(times[0], previous_sigma * 1000)
+                self.assertEqual(len(patches[1]), ref_count)
+                torch.testing.assert_close(times[0][:ref_count], previous_sigma * 1000)
                 torch.testing.assert_close(patches[-2], x.squeeze(2), rtol=0, atol=0)
                 if kind == "clean_corr":
-                    torch.testing.assert_close(patches[2], z[labels != 1000].squeeze(2), rtol=0, atol=0)
-                    torch.testing.assert_close(times[2], torch.zeros_like(times[2]), rtol=0, atol=0)
+                    torch.testing.assert_close(patches[0][ref_count:], z[labels != 1000].squeeze(2), rtol=0, atol=0)
+                    torch.testing.assert_close(times[0][ref_count:], torch.zeros_like(times[0][ref_count:]), rtol=0, atol=0)
+                else:
+                    self.assertEqual(len(patches[0]), ref_count)
                 with torch.no_grad():
                     y = model.y_embedder.embedding_table(labels)
                     prediction = model._run(
@@ -467,7 +476,7 @@ class SameNoiseReferenceTests(unittest.TestCase):
                         output, grads = train_step(model, kind, autocast=autocast, z=z, noise=noise)
                     finally:
                         handle.remove()
-                    self.assertEqual(grad_modes, ([False] * (2 if kind == "corr" else 3)) + [True, True])
+                    self.assertEqual(grad_modes, [False, False, True, True])
                     self.assertIsNone(z.grad)
                     self.assertIsNone(noise.grad)
                     self.assertTrue(bool(torch.isfinite(output).all()))

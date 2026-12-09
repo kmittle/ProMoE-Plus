@@ -17,9 +17,13 @@ blocks also carry the corr_router corrector (models_ProMoE_TC_corr_router.py):
   ablation ``align_detach_base: True`` uses stop_grad(s)+delta only in KL.
   These two flags are mutually exclusive;
 * a training step runs the corr_router reference passes, then the teacher
-  pass, then the student pass. With ``previous_state_mode: same_noise``, the
-  reference reuses ``clean_route_z`` and ``clean_route_noise`` and needs one
-  auxiliary pass; the teacher pass is unchanged.
+  pass, then the student pass. When ``teacher_input: clean`` (the default),
+  the clean teacher at ``t = 0`` has no dependency on the reference passes and
+  is batch-fused into the final auxiliary reference pass (running 3 forward
+  passes instead of 4 under ``previous`` + ``model_velocity``, or 2 under
+  ``same_noise`` / ``current``; if no image requests a reference, the clean
+  teacher runs standalone). ``teacher_input: estimated`` keeps 4 passes because
+  its teacher consumes the final reference estimate.
 
 By default the teacher uses real clean latents at t = 0 (``teacher_sigma_ratio: 0``): how a
 noisy teacher should use the correction is left open (user decision,
@@ -32,10 +36,14 @@ student reference is masked; the teacher always receives the unmasked
 estimate at t=0 and routes without correction. This adds reference-generation
 work, but no additional teacher pass.
 The corrector outputs zero at step 0, so with the default clean teacher and
-default KL gradients the first training step of a
-fresh model matches clean_route with the same ``clean_route_config`` bit for
-bit (and so ``ProMoE_TC_B`` when ``align_lam`` is 0 and ``contrastive_source``
-is ``student``); from then on the corrector learns.
+default KL gradients the first training step of a fresh model matches
+``clean_route`` with the same ``clean_route_config``: bit for bit on forward
+predictions and on all gradients when both ``align_lam`` is 0 and
+``contrastive_source`` is ``student`` (and so bit for bit with ``ProMoE_TC_B``),
+and mathematically equivalent up to floating-point matmul batch-tiling rounding
+on teacher-dependent gradients (KL when ``align_lam`` is positive, or
+teacher-sourced routing-contrastive loss when ``contrastive_source`` is
+``teacher``); from then on the corrector learns.
 """
 
 import torch
@@ -58,6 +66,44 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
     """
     align_detach_correction = False
     align_detach_base = False
+    _teacher_batch_offset = 0
+
+    def set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0):
+        if (
+            not isinstance(teacher_batch_offset, int)
+            or isinstance(teacher_batch_offset, bool)
+            or teacher_batch_offset < 0
+        ):
+            raise ValueError(f"invalid teacher_batch_offset {teacher_batch_offset!r}")
+        if teacher_batch_offset > 0 and phase != "teacher":
+            raise ValueError("teacher_batch_offset is only valid in the teacher phase")
+        super().set_phase(phase, sample_sigma=sample_sigma)
+        self._teacher_batch_offset = teacher_batch_offset
+
+    def forward(self, hidden_states, labels, timestep=None):
+        if self._phase != "teacher" or self._teacher_batch_offset == 0:
+            return super().forward(hidden_states, labels, timestep)
+        # Fused reference + clean-teacher pass: run the MoE layer once on the
+        # merged batch, then record teacher routing strictly from the suffix.
+        offset = self._teacher_batch_offset
+        if offset >= hidden_states.shape[0]:
+            raise RuntimeError(
+                f"teacher_batch_offset={offset} must be smaller than batch_size={hidden_states.shape[0]}"
+            )
+        final_output, _ = super(CleanRouteSparseMoeBlock, self).forward(hidden_states, labels, timestep)
+        router_weights, expert_indices, _ = self._router_output
+        self._router_output = None
+
+        teacher_hidden = hidden_states[offset:]
+        teacher_labels = labels[offset:]
+        teacher_indices = expert_indices[offset:]
+        batch_size, seq_len, _ = teacher_hidden.shape
+        routed = self._prototype_routed_tokens(teacher_labels, batch_size, seq_len)
+        tokens = teacher_hidden.reshape(-1, self.hidden_size)[routed]
+        indices = teacher_indices.reshape(-1, self.top_k)[routed]
+        cosines = self._alignment_cosines(tokens)
+        self._record_teacher(tokens, indices, cosines, seq_len)
+        return final_output, None
 
     def _student_losses(self, conference_loss, indices, weights, cosines, routed, seq_len):
         delta = self._corr_delta
@@ -121,9 +167,9 @@ class DiT(CorrRouterDiT):
             )
         self.is_clean_route_model = True
 
-    def _set_phase(self, phase, sample_sigma=None):
+    def _set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0):
         for block in self.moe_blocks():
-            block.set_phase(phase, sample_sigma=sample_sigma)
+            block.set_phase(phase, sample_sigma=sample_sigma, teacher_batch_offset=teacher_batch_offset)
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_sigma=None, corr_router_generator=None,
@@ -180,25 +226,65 @@ class DiT(CorrRouterDiT):
                     x, timestep, sigma, y, labels, corr_router_generator,
                     z=clean_route_z, noise=clean_route_noise, estimate_all=True,
                 )
+                if bool(routed_images.any()):
+                    ratio = self.teacher_sigma_ratio
+                    teacher_x = teacher_estimate[routed_images]
+                    teacher_t = timestep[routed_images] * ratio
+                    with torch.no_grad():
+                        self._set_phase("teacher")
+                        # No reference: the teacher routes by the uncorrected cosines.
+                        self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
+            elif bool(routed_images.any()):
+                teacher_recorded = False
+
+                def clean_teacher_inputs():
+                    ratio = self.teacher_sigma_ratio
+                    teacher_sigma = (ratio * sigma)[routed_images]
+                    shape = (-1,) + (1,) * (clean_route_z.dim() - 1)
+                    teacher_x = (
+                        (1.0 - teacher_sigma).view(shape) * clean_route_z[routed_images]
+                        + teacher_sigma.view(shape) * clean_route_noise[routed_images]
+                    )
+                    teacher_t = timestep[routed_images] * ratio
+                    return teacher_x, teacher_t, y[routed_images], labels[routed_images]
+
+                def fused_reference_and_teacher_run(ref_x, ref_t, ref_y, ref_labels, ref_reference):
+                    nonlocal teacher_recorded
+                    if teacher_recorded:
+                        raise RuntimeError("clean_route_corr_router fused teacher pass ran more than once")
+                    teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
+                    ref_batch = ref_x.shape[0]
+                    t_x = teacher_x
+                    if t_x.dim() != ref_x.dim():
+                        t_x = t_x.reshape(-1, *ref_x.shape[1:])
+                    merged_x = torch.cat((ref_x, t_x.to(dtype=ref_x.dtype)), dim=0)
+                    merged_t = torch.cat((ref_t.reshape(-1), teacher_t.reshape(-1).to(dtype=ref_t.dtype)), dim=0)
+                    merged_y = torch.cat((ref_y, teacher_y), dim=0)
+                    merged_labels = torch.cat((ref_labels, teacher_labels), dim=0)
+                    with torch.no_grad():
+                        self._set_phase("teacher", teacher_batch_offset=ref_batch)
+                        run_kwargs = {"output_batch_limit": ref_batch}
+                        if ref_reference is not None:
+                            run_kwargs["corrector_batch_limit"] = ref_batch
+                        out = self._run(merged_x, merged_t, merged_y, merged_labels, ref_reference, **run_kwargs)
+                    teacher_recorded = True
+                    return out
+
+                reference, _ = self._training_reference_with_estimate(
+                    x, timestep, sigma, y, labels, corr_router_generator,
+                    z=clean_route_z, noise=clean_route_noise,
+                    final_reference_run=fused_reference_and_teacher_run,
+                )
+                if not teacher_recorded:
+                    # Every conditional image dropped its reference (zero mode): run clean teacher alone.
+                    teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
+                    with torch.no_grad():
+                        self._set_phase("teacher")
+                        self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
             else:
                 reference = self._training_reference(
                     x, timestep, sigma, y, labels, corr_router_generator, z=clean_route_z, noise=clean_route_noise
                 )
-            if bool(routed_images.any()):
-                ratio = self.teacher_sigma_ratio
-                teacher_sigma = (ratio * sigma)[routed_images]
-                shape = (-1,) + (1,) * (clean_route_z.dim() - 1)
-                teacher_x = (
-                    (1.0 - teacher_sigma).view(shape) * clean_route_z[routed_images]
-                    + teacher_sigma.view(shape) * clean_route_noise[routed_images]
-                )
-                if self.teacher_input == "estimated":
-                    teacher_x = teacher_estimate[routed_images]
-                teacher_t = timestep[routed_images] * ratio
-                with torch.no_grad():
-                    self._set_phase("teacher")
-                    # No reference: the teacher routes by the uncorrected cosines.
-                    self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
             # The no-grad passes above left history-free weight casts in the
             # autocast cache; drop them so the student casts afresh.
             torch.clear_autocast_cache()

@@ -192,5 +192,11 @@ class December3ConfigTests(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(output).all()))
         self.assertEqual(set(gradients), {name for name, p in model.named_parameters() if p.requires_grad})
         self.assertTrue(all(bool(torch.isfinite(gradient).all()) for gradient in gradients.values()))
-        self.assertEqual([call["grad"] for call in calls], [False, False, False, True])
-        torch.testing.assert_close(calls[2]["x"], h.batch()[2][h.dropped_labels() != 1000], rtol=0, atol=0)
+        self.assertEqual([call["grad"] for call in calls], [False, False, True])
+        cond = h.dropped_labels() != 1000
+        teacher_count = int(cond.sum())
+        ref_count = len(calls[1]["x"]) - teacher_count
+        self.assertGreater(ref_count, 0)
+        self.assertEqual(len(calls[1]["result"]), ref_count)
+        torch.testing.assert_close(calls[1]["x"][ref_count:], h.batch()[2][cond], rtol=0, atol=0)
+        torch.testing.assert_close(calls[1]["t"][ref_count:], torch.zeros(teacher_count), rtol=0, atol=0)

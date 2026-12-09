@@ -203,20 +203,21 @@ def _previous_reference_latent(predict_velocity, x, timestep, sigma, reference_s
 @torch.no_grad()
 def estimate_clean_latent(predict_velocity, x, timestep, sigma, reference_sigma, y, labels,
                           *, reference_mode="previous", previous_state_mode="model_velocity",
-                          z=None, noise=None):
+                          z=None, noise=None, endpoint_velocity_fn=None):
     """Estimate clean latents from model velocities; inputs already select valid images.
 
     The callable predicts a velocity with no reference. Neither the teacher
     nor the student backpropagates through these auxiliary predictions.
     """
+    final_velocity = predict_velocity if endpoint_velocity_fn is None else endpoint_velocity_fn
     shape = (-1,) + (1,) * (x.dim() - 1)
     if reference_mode == "current":
-        return x - sigma.view(shape) * predict_velocity(x, timestep, y, labels)
+        return x - sigma.view(shape) * final_velocity(x, timestep, y, labels)
     previous = _previous_reference_latent(
         predict_velocity, x, timestep, sigma, reference_sigma, y, labels,
         previous_state_mode=previous_state_mode, z=z, noise=noise,
     )
-    previous_velocity = predict_velocity(previous, reference_sigma * NUM_TRAIN_TIMESTEPS, y, labels)
+    previous_velocity = final_velocity(previous, reference_sigma * NUM_TRAIN_TIMESTEPS, y, labels)
     return previous - reference_sigma.view(shape) * previous_velocity
 
 
@@ -487,6 +488,18 @@ class CorrRouterBlockMixin:
 
         batch_size, seq_len, _ = hidden_states.shape
         device = hidden_states.device
+        corrector_batch_limit = context.get("corrector_batch_limit")
+        if corrector_batch_limit is not None:
+            if torch.is_grad_enabled() or self._corr_record:
+                raise RuntimeError("corrector_batch_limit is only supported for non-recorded no-grad passes")
+            if (
+                not isinstance(corrector_batch_limit, int)
+                or isinstance(corrector_batch_limit, bool)
+                or not 0 <= corrector_batch_limit <= batch_size
+            ):
+                raise ValueError(
+                    f"invalid corrector_batch_limit {corrector_batch_limit!r} for batch_size={batch_size}"
+                )
         flat_input = hidden_states.view(-1, self.hidden_size)
         flat_labels = labels.view(batch_size, 1).expand(-1, seq_len).reshape(-1)
         # use_uncond_expert is required (init_corr_router).
@@ -508,11 +521,27 @@ class CorrRouterBlockMixin:
             input_norm = F.normalize(conditional_tokens, p=2, dim=1)
             cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
             cos_sim = input_norm @ cluster_norm.T
-            correction_context = context
-            if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
-                correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
-            delta = self._correction(cos_sim, cond_positions, seq_len, correction_context)
-            topk_scores, topk_idx = torch.topk(cos_sim + delta.to(cos_sim.dtype), k=self.top_k, dim=1)
+            if corrector_batch_limit is None:
+                correction_context = context
+                if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
+                    correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
+                delta = self._correction(cos_sim, cond_positions, seq_len, correction_context)
+                routing_scores = cos_sim + delta.to(cos_sim.dtype)
+            else:
+                token_limit = corrector_batch_limit * seq_len
+                corr_selector = cond_positions < token_limit
+                if bool(corr_selector.any()):
+                    corr_positions = cond_positions[corr_selector]
+                    corr_cos = cos_sim[corr_selector]
+                    correction_context = context
+                    if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
+                        correction_context = {**context, "hidden_tokens": conditional_tokens[corr_selector].detach()}
+                    corr_delta = self._correction(corr_cos, corr_positions, seq_len, correction_context)
+                    routing_scores = cos_sim.clone()
+                    routing_scores[corr_selector] = corr_cos + corr_delta.to(cos_sim.dtype)
+                else:
+                    routing_scores = cos_sim
+            topk_scores, topk_idx = torch.topk(routing_scores, k=self.top_k, dim=1)
             if self.gate_score_source == "base":
                 gate_scores = cos_sim.gather(1, topk_idx)
             else:
@@ -872,22 +901,51 @@ class DiT(nn.Module):
             "sample_sigma": sample_sigma,
         }
 
-    def _run(self, x, timestep, y, labels, reference=None, record=False, final_layer=True):
+    def _run(self, x, timestep, y, labels, reference=None, record=False, final_layer=True,
+             *, output_batch_limit=None, corrector_batch_limit=None):
         """The conference forward after the label embedding.
 
         ``reference`` = (x0_hat, sigma_ref, has_reference, sample_sigma) feeds
         every corrector; ``None`` routes without correction.  ``record`` keeps
-        the correction diagnostics of this pass.
+        the correction diagnostics of this pass.  ``output_batch_limit`` slices
+        the final output head to a batch prefix (for fused reference+teacher
+        no-grad passes), and ``corrector_batch_limit`` restricts ``reference``
+        corrections to that prefix while routing the suffix with raw cosines.
         """
         if len(x.shape) != 4:
             x = x.squeeze(2)
+        batch_size = x.shape[0]
+        if output_batch_limit is not None:
+            if (
+                not isinstance(output_batch_limit, int)
+                or isinstance(output_batch_limit, bool)
+                or not 0 < output_batch_limit <= batch_size
+            ):
+                raise ValueError(f"invalid output_batch_limit {output_batch_limit!r} for batch_size={batch_size}")
+        if corrector_batch_limit is not None:
+            if reference is None:
+                raise ValueError("corrector_batch_limit requires a non-None reference")
+            if torch.is_grad_enabled() or record:
+                raise RuntimeError("corrector_batch_limit is only supported for non-recorded no-grad passes")
+            if (
+                not isinstance(corrector_batch_limit, int)
+                or isinstance(corrector_batch_limit, bool)
+                or not 0 <= corrector_batch_limit <= batch_size
+            ):
+                raise ValueError(
+                    f"invalid corrector_batch_limit {corrector_batch_limit!r} for batch_size={batch_size}"
+                )
 
         x = self.x_embedder(x) + self.pos_embed  # (N, T, D), where T = H * W / patch_size ** 2
         t = self.t_embedder(timestep)                   # (N, D)
         c = t + y                                # (N, D)
         blocks = self.moe_blocks()
         if reference is not None:
-            context = self._corr_context(reference, c, timestep)
+            if corrector_batch_limit is None:
+                context = self._corr_context(reference, c, timestep)
+            else:
+                context = self._corr_context(reference, c[:corrector_batch_limit], timestep[:corrector_batch_limit])
+                context["corrector_batch_limit"] = corrector_batch_limit
             if (
                 record
                 and self._last_corr_null_reference_mask is not None
@@ -906,6 +964,9 @@ class DiT(nn.Module):
                     block.set_corr_context(None)
         if not final_layer:
             return None
+        if output_batch_limit is not None:
+            x = x[:output_batch_limit]
+            c = c[:output_batch_limit]
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
         return x
@@ -924,7 +985,7 @@ class DiT(nn.Module):
 
     @torch.no_grad()
     def _estimate_with_null_references(self, x, timestep, sigma, reference_sigma, y, labels,
-                                       dropped, *, z, noise, estimate_all):
+                                       dropped, *, z, noise, estimate_all, endpoint_velocity_fn=None):
         """Keep the previous latent conditional; replace labels only in the endpoint estimate."""
         previous = _previous_reference_latent(
             self._reference_velocity, x, timestep, sigma, reference_sigma, y, labels,
@@ -937,7 +998,8 @@ class DiT(nn.Module):
             # y and labels are indexed copies, leaving the formal student's input intact.
             y[dropped] = null_y
             labels[dropped] = null_labels
-            velocity = self._reference_velocity(previous, reference_t, y, labels)
+            final_velocity = self._reference_velocity if endpoint_velocity_fn is None else endpoint_velocity_fn
+            velocity = final_velocity(previous, reference_t, y, labels)
             return previous - reference_sigma.view(shape) * velocity, None
 
         # The teacher needs every conditional estimate. Append the null copies
@@ -954,13 +1016,20 @@ class DiT(nn.Module):
         )
 
     def _training_reference_with_estimate(self, x, timestep, sigma, y, labels, generator,
-                                         *, z=None, noise=None, estimate_all=False):
+                                         *, z=None, noise=None, estimate_all=False,
+                                         final_reference_run=None):
         """Return (student reference, unmasked estimate).
 
         With estimate_all, every conditional image gets a meaningful teacher
         estimate. The dropout draw replaces only the student's reference.
         Absent references (including the optional t=1000 rule) have sigma_ref=1.
+        When ``final_reference_run`` is provided (and ``estimate_all`` is False),
+        it replaces the single final auxiliary ``self._run(...)`` call so a
+        caller with independent teacher inputs (e.g. clean teacher at t=0) can
+        batch them into that pass.
         """
+        if final_reference_run is not None and estimate_all:
+            raise ValueError("final_reference_run is not supported when estimate_all=True")
         batch = x.shape[0]
         device = x.device
         if not torch.allclose(timestep.float(), sigma * NUM_TRAIN_TIMESTEPS, rtol=1e-4, atol=1e-3):
@@ -1000,17 +1069,25 @@ class DiT(nn.Module):
             dropped = None if null_reference is None else null_reference[index]
             inputs = (x[index], timestep[index], current_sigma, previous_sigmas[index], y[index], labels[index])
             original = {"z": None if z is None else z[index], "noise": None if noise is None else noise[index]}
+            is_refinement = self.reference_mode in ("current_history", "current_refined")
+            endpoint_velocity_fn = None
+            if final_reference_run is not None and not is_refinement:
+                def endpoint_velocity_fn(ref_x, ref_t, ref_y, ref_labels):
+                    ref_arg = self._no_reference(ref_x) if self.reference_velocity_use_corrector else None
+                    return self._velocity(final_reference_run(ref_x, ref_t, ref_y, ref_labels, ref_arg), ref_x)
             if dropped is not None and bool(dropped.any()):
                 estimate, null_estimate = self._estimate_with_null_references(
-                    *inputs, dropped=dropped, estimate_all=estimate_all, **original,
+                    *inputs, dropped=dropped, estimate_all=estimate_all,
+                    endpoint_velocity_fn=endpoint_velocity_fn, **original,
                 )
             else:
                 seed_mode = "current" if self.reference_mode in ("current", "current_refined") else "previous"
                 estimate = estimate_clean_latent(
                     self._reference_velocity, *inputs, reference_mode=seed_mode,
-                    previous_state_mode=self.previous_state_mode, **original,
+                    previous_state_mode=self.previous_state_mode,
+                    endpoint_velocity_fn=endpoint_velocity_fn, **original,
                 )
-            if self.reference_mode in ("current_history", "current_refined"):
+            if is_refinement:
                 # Refine at the unchanged current input, with either a simulated
                 # past reference or the first current-point estimate as seed.
                 with torch.no_grad():
@@ -1019,8 +1096,9 @@ class DiT(nn.Module):
                         estimate.to(x.dtype), previous_sigmas[index],
                         torch.ones(index.numel(), dtype=torch.bool, device=device), current_sigma,
                     )
+                    run_fn = self._run if final_reference_run is None else final_reference_run
                     velocity = self._velocity(
-                        self._run(current, timestep[index], y[index], labels[index], seed), current
+                        run_fn(current, timestep[index], y[index], labels[index], seed), current
                     )
                     shape = (-1,) + (1,) * (x.dim() - 1)
                     estimate = current - current_sigma.view(shape) * velocity
