@@ -166,6 +166,49 @@ class NullClassReferenceTests(unittest.TestCase):
                 class_dropout_prob=0, **h.MODEL_KWARGS,
             )
 
+    def test_prob_one_allowed_only_for_null_class_and_switches_all_active_references(self):
+        # Zero mode must continue to refuse no_reference_prob == 1.0; null_class accepts 1.0
+        # while still refusing > 1.0, < 0.0, NaN, and booleans.
+        for bad_cfg in (
+            h.corr_config(reference_dropout_mode="zero", no_reference_prob=1.0),
+            h.corr_config(reference_dropout_mode="null_class", no_reference_prob=1.01),
+            h.corr_config(reference_dropout_mode="null_class", no_reference_prob=-0.01),
+            h.corr_config(reference_dropout_mode="null_class", no_reference_prob=float("nan")),
+            h.corr_config(reference_dropout_mode="null_class", no_reference_prob=True),
+            h.corr_config(reference_dropout_mode="zero", no_reference_prob=False),
+        ):
+            with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ValueError):
+                h.corr_router.parse_corr_router_config(bad_cfg)
+
+        parsed = h.corr_router.parse_corr_router_config(
+            h.corr_config(reference_dropout_mode="null_class", no_reference_prob=1.0)
+        )
+        self.assertEqual(parsed["no_reference_prob"], 1.0)
+
+        previous = self.conditional_previous()
+        all_active_labels = self.labels.masked_fill(self.active, h.corr_router.UNCOND_LABEL)
+        expected_null_est = previous - self.previous_sigma.view(SHAPE) * _velocity_by_label(
+            previous, all_active_labels
+        )
+        for estimate_all in (False, True):
+            with self.subTest(estimate_all=estimate_all):
+                reference, full, model, calls = self.run_reference(
+                    "null_class", estimate_all=estimate_all, prob=1.0
+                )
+                self.assertEqual(len(calls), 2)
+                self.check_equal(calls[0][3], self.labels[self.cond])
+                self.check_equal(reference[0], torch.where(self.active.view(SHAPE), expected_null_est, 0))
+                self.check_equal(reference[1], torch.where(self.active, self.previous_sigma, 1))
+                self.check_equal(reference[2], self.active)
+                self.assertEqual(model.last_corr_null_ref_count.item(), int(self.active.sum()))
+                if estimate_all:
+                    cond_est = previous - self.previous_sigma.view(SHAPE) * _velocity_by_label(
+                        previous, self.labels
+                    )
+                    self.check_equal(full, torch.where(self.cond.view(SHAPE), cond_est, 0))
+                else:
+                    self.check_equal(calls[1][3], all_active_labels[self.cond])
+
 
 class NullClassIntegrationTests(unittest.TestCase):
     def test_real_forward_preserves_teacher_input_and_formal_student_labels(self):
@@ -221,6 +264,57 @@ class NullClassIntegrationTests(unittest.TestCase):
                 stats = train._collect_corr_router_stats(model)
                 self.assertEqual(set(stats), set(train.CORR_ROUTER_STAT_NAMES))
                 self.assertTrue(all(bool(torch.isfinite(value)) for value in stats.values()))
+
+    def test_clean_drop1p0_config_matches_drop0p75_and_trains_fused_3pass(self):
+        import sample
+        import train
+        from config import cfg
+        from hw_monitor import STEP_TIMING_FWD_KEYS, StepForwardTimer, detect_teacher_kind
+        from utils import deep_update
+
+        p75 = ROOT / "configs" / "004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p75.yaml"
+        p100 = ROOT / "configs" / "004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0.yaml"
+        expected = yaml.safe_load(p75.read_text())
+        expected["DiT_B_config"]["corr_router_config"]["no_reference_prob"] = 1.0
+        actual = yaml.safe_load(p100.read_text())
+        self.assertEqual(actual, expected)
+
+        cls, key = train.model_dict[actual["model_name"]]
+        self.assertEqual(sample.model_dict[actual["model_name"]], (cls, key))
+        merged = copy.deepcopy(cfg)
+        deep_update(merged, actual)
+        kwargs = dict(merged[key], **h.MODEL_KWARGS)
+        kwargs["MoE_config"].moe_intermediate_size = 32
+        kwargs["MoE_config"].shared_expert_intermediate_size = 32
+        model = h.perturb_correctors(h.perturb(cls(**kwargs)))
+        self.assertEqual(model.teacher_input, "clean")
+        self.assertEqual(model.reference_dropout_mode, "null_class")
+        self.assertEqual(model.no_reference_prob, 1.0)
+
+        timer = StepForwardTimer(
+            device=torch.device("cpu"),
+            teacher_kind=detect_teacher_kind(model),
+            enabled=True,
+        )
+        timer.begin_step(active=True)
+        timer.begin_microbatch_compute()
+        with record_runs(model) as calls, timer.instrument_model(model):
+            output, grads = h.train_step(model, "clean_corr", autocast=True)
+        metrics = timer.finish_step(grad_mix=1)
+
+        self.assertTrue(bool(torch.isfinite(output).all()))
+        self.assertEqual(set(grads), {n for n, p in model.named_parameters() if p.requires_grad})
+        self.assertTrue(all(bool(torch.isfinite(g).all()) for g in grads.values()))
+        self.assertEqual([c["grad"] for c in calls], [False, False, True])
+        observed = tuple(k for k in STEP_TIMING_FWD_KEYS if metrics[f"count_{k}"] > 0)
+        self.assertEqual(observed, ("ref_prev", "ref_teacher", "student"))
+
+        stats = train._collect_corr_router_stats(model)
+        self.assertEqual(set(stats), set(train.CORR_ROUTER_STAT_NAMES))
+        self.assertTrue(all(bool(torch.isfinite(value)) for value in stats.values()))
+        self.assertAlmostEqual(float(stats["corr_router_null_ref_frac"]), 1.0, places=6)
+        self.assertAlmostEqual(float(stats["corr_router_switch_cond_ref"]), 0.0, places=6)
+        self.assertEqual(float(stats["corr_router_switch_null_ref"]), float(stats["corr_router_switch_ref"]))
 
 
 if __name__ == "__main__":

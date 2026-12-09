@@ -64,6 +64,10 @@ Previous-step sampling already starts with no reference at t=1000.
 student images valid references at the original sigma_ref. The simulated
 previous latent is still conditional; only the velocity estimated there uses
 the null class. An estimated teacher always keeps the conditional estimate.
+Because every selected image still receives a valid reference, ``null_class``
+allows ``no_reference_prob`` in ``[0, 1]`` (with ``1.0`` switching every
+non-endpoint conditional image's reference estimate to the null class), while
+``zero`` continues to require ``[0, 1)``.
 This option is training-only and supports both previous-state constructions.
 
 ``x_prev`` is a function of ``x_t`` alone, as the previous point of a sampling
@@ -260,8 +264,26 @@ def parse_corr_router_config(corr_router_config):
         raise ValueError(f"corr_router_config.skip_intervals must lie in [1, {NUM_TRAIN_TIMESTEPS})")
     if len(set(skip_intervals)) != len(skip_intervals):
         raise ValueError("corr_router_config.skip_intervals must not repeat a value")
-    no_reference_prob = float(config["no_reference_prob"])
-    if not (math.isfinite(no_reference_prob) and 0.0 <= no_reference_prob < 1.0):
+    reference_dropout_mode = config.get("reference_dropout_mode", "zero")
+    if not isinstance(reference_dropout_mode, str) or reference_dropout_mode not in ("zero", "null_class"):
+        raise ValueError("corr_router_config.reference_dropout_mode must be 'zero' or 'null_class'")
+    raw_no_reference_prob = config["no_reference_prob"]
+    if isinstance(raw_no_reference_prob, bool) or not isinstance(raw_no_reference_prob, Real):
+        raise ValueError(
+            f"corr_router_config.no_reference_prob must be a real number, got {raw_no_reference_prob!r}"
+        )
+    try:
+        no_reference_prob = float(raw_no_reference_prob)
+    except OverflowError as exc:
+        raise ValueError(
+            f"corr_router_config.no_reference_prob must be finite, got {raw_no_reference_prob!r}"
+        ) from exc
+    if reference_dropout_mode == "null_class":
+        if not (math.isfinite(no_reference_prob) and 0.0 <= no_reference_prob <= 1.0):
+            raise ValueError(
+                "corr_router_config.no_reference_prob must lie in [0, 1] when reference_dropout_mode is 'null_class'"
+            )
+    elif not (math.isfinite(no_reference_prob) and 0.0 <= no_reference_prob < 1.0):
         raise ValueError("corr_router_config.no_reference_prob must lie in [0, 1)")
     zero_reference_at_t1000 = config.get("zero_reference_at_t1000", False)
     if not isinstance(zero_reference_at_t1000, bool):
@@ -277,9 +299,6 @@ def parse_corr_router_config(corr_router_config):
         )
     if reference_mode in CURRENT_REFERENCE_MODES and previous_state_mode != "model_velocity":
         raise ValueError("current reference_mode requires previous_state_mode: model_velocity")
-    reference_dropout_mode = config.get("reference_dropout_mode", "zero")
-    if not isinstance(reference_dropout_mode, str) or reference_dropout_mode not in ("zero", "null_class"):
-        raise ValueError("corr_router_config.reference_dropout_mode must be 'zero' or 'null_class'")
     if reference_dropout_mode == "null_class" and reference_mode != "previous":
         raise ValueError("reference_dropout_mode: null_class requires reference_mode: previous")
     flags = {}
