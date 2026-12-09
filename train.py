@@ -3125,11 +3125,39 @@ def worker(gpu, cfg):
     else:
         use_amp = False
 
-    moe_grouped_gemm_enabled = resolve_moe_grouped_gemm_enabled(cfg)
-    set_moe_grouped_gemm_enabled(moe_grouped_gemm_enabled)
-    if moe_grouped_gemm_enabled and use_amp and torch.cuda.is_available():
-        probe_grouped_mm_support(torch.device("cuda", gpu))
-    elif not moe_grouped_gemm_enabled:
+    grouped_gemm_error = None
+    moe_grouped_gemm_enabled = False
+    moe_grouped_gemm_cap = None
+    try:
+        moe_grouped_gemm_enabled = resolve_moe_grouped_gemm_enabled(cfg)
+        set_moe_grouped_gemm_enabled(moe_grouped_gemm_enabled)
+        if moe_grouped_gemm_enabled and use_amp and torch.cuda.is_available():
+            moe_grouped_gemm_cap = probe_grouped_mm_support(torch.device("cuda", gpu))
+    except Exception as exc:
+        grouped_gemm_error = f"{type(exc).__name__}: {exc}"
+    _synchronize_sealed_error(
+        grouped_gemm_error,
+        "MoE Grouped GEMM startup",
+        cfg.world_size,
+    )
+    if cfg.world_size > 1 and dist.is_available() and dist.is_initialized():
+        rank_states = [None] * cfg.world_size
+        local_state = (
+            bool(moe_grouped_gemm_enabled),
+            None
+            if moe_grouped_gemm_cap is None
+            else (bool(moe_grouped_gemm_cap.supported), moe_grouped_gemm_cap.backend),
+        )
+        dist.all_gather_object(rank_states, local_state)
+        if len(set(rank_states)) > 1:
+            logging.warning(
+                "MoE Grouped GEMM configuration/capability differed across DDP ranks (%s); "
+                "disabling grouped GEMM uniformly across all ranks.",
+                rank_states,
+            )
+            moe_grouped_gemm_enabled = False
+            set_moe_grouped_gemm_enabled(False, override_env=True)
+    if not moe_grouped_gemm_enabled:
         logging.info("MoE Grouped GEMM DISABLED (using legacy per-expert loop).")
 
     if cfg.rank == 0:

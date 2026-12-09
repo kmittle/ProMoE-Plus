@@ -234,6 +234,7 @@ class SparseMoeBlock(nn.Module):
                 pass_out_dtype=grouped_cap.pass_out_dtype,
                 contiguous_b=grouped_cap.contiguous_b,
                 align=grouped_cap.align,
+                requires_padding=grouped_cap.requires_padding,
                 compute_dtype=torch.bfloat16,
             )
         else:
