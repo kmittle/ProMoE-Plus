@@ -631,3 +631,331 @@ class TrainingHardwareMonitor:
         if self._nvml is not None:
             self._nvml.close()
             self._nvml = None
+
+
+STEP_TIMING_FWD_KEYS: tuple[str, ...] = (
+    "ref_prev",
+    "ref_est",
+    "ref_refine",
+    "ref_teacher",
+    "teacher",
+    "student",
+)
+
+
+def detect_teacher_kind(model) -> str | None:
+    """Identify the clean/estimated teacher mechanism of ``model`` (or ``None``)."""
+    raw_model = getattr(model, "module", model)
+    teacher_input = getattr(raw_model, "teacher_input", None)
+    if teacher_input in ("clean", "estimated"):
+        return str(teacher_input)
+    if getattr(raw_model, "is_dual_route_model", False):
+        return "dual"
+    if getattr(raw_model, "is_clean_route_model", False):
+        return "clean"
+    return None
+
+
+def _classify_run_pass(
+    raw_model,
+    *,
+    grad_enabled: bool,
+    ref_pass_idx: int,
+    run_kwargs: dict,
+) -> str:
+    """Classify one internal ``DiT._run(...)`` call into a fixed timing slot."""
+    moe_blocks = raw_model.moe_blocks() if hasattr(raw_model, "moe_blocks") else ()
+    first_moe = moe_blocks[0] if moe_blocks else None
+    phase = getattr(first_moe, "_phase", None)
+    if grad_enabled or phase == "student":
+        return "student"
+    if phase == "teacher":
+        offset = getattr(first_moe, "_teacher_batch_offset", 0)
+        if offset > 0 or run_kwargs.get("output_batch_limit") is not None:
+            return "ref_teacher"
+        return "teacher"
+    ref_mode = getattr(raw_model, "reference_mode", "previous")
+    prev_mode = getattr(raw_model, "previous_state_mode", "model_velocity")
+    if prev_mode == "same_noise" or ref_mode == "current":
+        return "ref_est"
+    if ref_mode == "current_refined":
+        return "ref_est" if ref_pass_idx == 0 else "ref_refine"
+    if ref_mode == "current_history":
+        if ref_pass_idx == 0:
+            return "ref_prev"
+        if ref_pass_idx == 1:
+            return "ref_est"
+        return "ref_refine"
+    return "ref_prev" if ref_pass_idx == 0 else "ref_est"
+
+
+class StepForwardTimer:
+    """Zero-overhead-on-non-log-steps timer for per-forward, backward, and total step cost.
+
+    Activated only on ``log_interval`` steps for clean/estimated teacher models.
+    On CUDA devices, records asynchronous ``torch.cuda.Event`` pairs around each
+    internal ``_run(...)`` pass, backward pass, optimizer/EMA update, and per-microbatch
+    compute span, synchronizing once at step end so the GPU pipeline is never stalled
+    mid-step and async work from the previous step never contaminates ``step_total_ms``.
+    """
+
+    def __init__(
+        self,
+        *,
+        device,
+        rank: int = 0,
+        world_size: int = 1,
+        teacher_kind: str | None = None,
+        enabled: bool = True,
+        event_factory=None,
+        sync_fn=None,
+    ):
+        self.device = torch.device(device) if not isinstance(device, torch.device) else device
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
+        self.teacher_kind = teacher_kind
+        self.enabled = bool(enabled and teacher_kind is not None)
+        if event_factory is not None:
+            self._use_events = True
+            self._event_factory = event_factory
+            self._record_event = lambda ev: ev.record()
+            self._sync_fn = sync_fn
+        elif self.enabled and self.device.type == "cuda" and torch.cuda.is_available():
+            self._use_events = True
+            self._event_factory = lambda: torch.cuda.Event(enable_timing=True)
+            self._record_event = lambda ev: ev.record(
+                torch.cuda.current_stream(self.device)
+            )
+            self._sync_fn = lambda: torch.cuda.synchronize(self.device)
+        else:
+            self._use_events = False
+            self._event_factory = None
+            self._record_event = None
+            self._sync_fn = sync_fn
+
+        self._active: bool = False
+        self._reset_step_buffers()
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _reset_step_buffers(self) -> None:
+        self._fwd_spans: dict[str, list[tuple]] = {k: [] for k in STEP_TIMING_FWD_KEYS}
+        self._bwd_spans: list[tuple] = []
+        self._opt_spans: list[tuple] = []
+        self._mb_spans: list[tuple] = []
+        self._open_mb_start = None
+        self._data_sec: float = 0.0
+
+    def _mark(self):
+        if self._use_events:
+            ev = self._event_factory()
+            self._record_event(ev)
+            return ev
+        return time.perf_counter()
+
+    def _elapsed_ms(self, start, end) -> float:
+        if self._use_events:
+            return max(0.0, float(start.elapsed_time(end)))
+        return max(0.0, (float(end) - float(start)) * 1000.0)
+
+    def begin_step(self, *, active: bool) -> None:
+        self._reset_step_buffers()
+        self._active = bool(self.enabled and active)
+
+    def record_data_time(self, elapsed_sec: float) -> None:
+        if not self._active:
+            return
+        if elapsed_sec > 0.0:
+            self._data_sec += float(elapsed_sec)
+
+    def begin_microbatch_compute(self) -> None:
+        if not self._active:
+            return
+        if self._open_mb_start is not None:
+            self._mb_spans.append((self._open_mb_start, self._mark()))
+        self._open_mb_start = self._mark()
+
+    def end_microbatch_compute(self) -> None:
+        if not self._active or self._open_mb_start is None:
+            return
+        self._mb_spans.append((self._open_mb_start, self._mark()))
+        self._open_mb_start = None
+
+    @contextlib.contextmanager
+    def instrument_model(self, model):
+        if not self._active:
+            yield
+            return
+        raw_model = getattr(model, "module", model)
+        if not hasattr(raw_model, "_run"):
+            start = self._mark()
+            try:
+                yield
+            finally:
+                self._fwd_spans["student"].append((start, self._mark()))
+            return
+
+        had_instance_attr = "_run" in raw_model.__dict__
+        orig_instance_val = raw_model.__dict__.get("_run")
+        orig_run = raw_model._run
+        ref_pass_idx = 0
+
+        def timed_run(*args, **kwargs):
+            nonlocal ref_pass_idx
+            slot = _classify_run_pass(
+                raw_model,
+                grad_enabled=torch.is_grad_enabled(),
+                ref_pass_idx=ref_pass_idx,
+                run_kwargs=kwargs,
+            )
+            if slot in ("ref_prev", "ref_est", "ref_refine"):
+                ref_pass_idx += 1
+            start = self._mark()
+            try:
+                return orig_run(*args, **kwargs)
+            finally:
+                self._fwd_spans[slot].append((start, self._mark()))
+
+        raw_model._run = timed_run
+        try:
+            yield
+        finally:
+            if had_instance_attr:
+                raw_model._run = orig_instance_val
+            else:
+                raw_model.__dict__.pop("_run", None)
+
+    @contextlib.contextmanager
+    def measure_backward(self):
+        if not self._active:
+            yield
+            return
+        start = self._mark()
+        try:
+            yield
+        finally:
+            self._bwd_spans.append((start, self._mark()))
+
+    @contextlib.contextmanager
+    def measure_optimizer(self):
+        if not self._active:
+            yield
+            return
+        start = self._mark()
+        try:
+            yield
+        finally:
+            self._opt_spans.append((start, self._mark()))
+
+    def finish_step(self, *, grad_mix: int = 1) -> dict[str, float | int | str] | None:
+        if not self._active:
+            return None
+        grad_mix = max(1, int(grad_mix))
+        try:
+            if self._open_mb_start is not None:
+                self._mb_spans.append((self._open_mb_start, self._mark()))
+                self._open_mb_start = None
+            if self._sync_fn is not None:
+                self._sync_fn()
+
+            fwd_ms = [
+                sum(self._elapsed_ms(s, e) for s, e in self._fwd_spans[k])
+                for k in STEP_TIMING_FWD_KEYS
+            ]
+            fwd_counts = [float(len(self._fwd_spans[k])) for k in STEP_TIMING_FWD_KEYS]
+            fwd_total_ms = sum(fwd_ms)
+            bwd_ms = sum(self._elapsed_ms(s, e) for s, e in self._bwd_spans)
+            opt_ms = sum(self._elapsed_ms(s, e) for s, e in self._opt_spans)
+            data_ms = self._data_sec * 1000.0
+            if self._mb_spans:
+                compute_ms = sum(self._elapsed_ms(s, e) for s, e in self._mb_spans)
+            else:
+                compute_ms = fwd_total_ms + bwd_ms + opt_ms
+            step_total_ms = data_ms + compute_ms
+
+            # Fixed-schema reduction keeps all DDP ranks in lockstep even when ranks
+            # take different dropout branches (e.g., all-dropped zero-reference fallback).
+            payload = [
+                *fwd_ms,
+                *fwd_counts,
+                fwd_total_ms,
+                bwd_ms,
+                opt_ms,
+                data_ms,
+                step_total_ms,
+            ]
+            if dist.is_available() and dist.is_initialized() and self.world_size > 1:
+                vec = torch.tensor(payload, dtype=torch.float64, device=self.device)
+                dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+                vec /= float(self.world_size)
+                payload = vec.tolist()
+
+            n_keys = len(STEP_TIMING_FWD_KEYS)
+            reduced_ms = payload[:n_keys]
+            reduced_counts = payload[n_keys : 2 * n_keys]
+            r_fwd_total, r_bwd, r_opt, r_data, r_total = payload[2 * n_keys :]
+
+            metrics: dict[str, float | int | str] = {
+                "teacher_kind": str(self.teacher_kind),
+                "grad_mix": grad_mix,
+                "fwd_passes_total": float(sum(reduced_counts)),
+                "fwd_passes_per_microbatch": float(sum(reduced_counts)) / float(grad_mix),
+                "fwd_total_ms": float(r_fwd_total),
+                "bwd_ms": float(r_bwd),
+                "opt_ms": float(r_opt),
+                "data_ms": float(r_data),
+                "step_total_ms": float(r_total),
+            }
+            for idx, key in enumerate(STEP_TIMING_FWD_KEYS):
+                metrics[f"fwd_{key}_ms"] = float(reduced_ms[idx])
+                metrics[f"count_{key}"] = float(reduced_counts[idx])
+            return metrics
+        finally:
+            self._active = False
+            self._reset_step_buffers()
+
+
+def format_step_timing_log(step: int, timing: dict[str, float | int | str]) -> str:
+    """Render a compact, parseable ``[StepTiming]`` line for ``training.log``."""
+    teacher = str(timing.get("teacher_kind", "unknown"))
+    grad_mix = max(1, int(timing.get("grad_mix", 1)))
+    passes_per_mb = float(timing.get("fwd_passes_per_microbatch", 0.0))
+    if abs(passes_per_mb - round(passes_per_mb)) < 1e-6:
+        passes_str = str(int(round(passes_per_mb)))
+    else:
+        passes_str = f"{passes_per_mb:.2f}"
+    parts = [f"[StepTiming] step={int(step)}", f"teacher={teacher}", f"fwd_passes={passes_str}"]
+    if grad_mix > 1:
+        parts.append(f"grad_mix={grad_mix}")
+    fwd_idx = 1
+    for key in STEP_TIMING_FWD_KEYS:
+        if float(timing.get(f"count_{key}", 0.0)) > 0.0:
+            parts.append(f"fwd{fwd_idx}_{key}_ms={float(timing[f'fwd_{key}_ms']):.2f}")
+            fwd_idx += 1
+    parts.append(f"fwd_total_ms={float(timing['fwd_total_ms']):.2f}")
+    parts.append(f"bwd_ms={float(timing['bwd_ms']):.2f}")
+    parts.append(f"opt_ms={float(timing['opt_ms']):.2f}")
+    parts.append(f"data_ms={float(timing['data_ms']):.2f}")
+    parts.append(f"step_total_ms={float(timing['step_total_ms']):.2f}")
+    return " ".join(parts)
+
+
+def write_step_timing_to_tensorboard(writer, timing: dict[str, float | int | str], step: int) -> None:
+    if writer is None or not timing:
+        return
+    for key in STEP_TIMING_FWD_KEYS:
+        if float(timing.get(f"count_{key}", 0.0)) > 0.0:
+            tag_name = "student_fwd" if key == "student" else key
+            writer.add_scalar(f"Perf/step_timing_{tag_name}_ms", float(timing[f"fwd_{key}_ms"]), step)
+    for src_key, tb_tag in (
+        ("fwd_passes_per_microbatch", "Perf/step_timing_fwd_passes"),
+        ("fwd_total_ms", "Perf/step_timing_fwd_total_ms"),
+        ("bwd_ms", "Perf/step_timing_bwd_ms"),
+        ("opt_ms", "Perf/step_timing_opt_ms"),
+        ("data_ms", "Perf/step_timing_data_ms"),
+        ("step_total_ms", "Perf/step_timing_step_total_ms"),
+    ):
+        if src_key in timing:
+            writer.add_scalar(tb_tag, float(timing[src_key]), step)

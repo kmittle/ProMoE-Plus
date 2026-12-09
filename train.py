@@ -55,13 +55,17 @@ os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
 
 from config import cfg
 from hw_monitor import (
+    StepForwardTimer,
     TrainingHardwareMonitor,
     calibrate_step_flops_per_gpu,
     detect_gpu_peak_tflops,
+    detect_teacher_kind,
     format_hw_metrics,
+    format_step_timing_log,
     infer_model_input_spec,
     is_hw_monitor_enabled,
     write_hw_metrics_to_tensorboard,
+    write_step_timing_to_tensorboard,
 )
 from latent_ram_cache import SharedLatentRamCache, resolve_latent_ram_cache_settings
 from models.auxiliary_loss import backward_with_auxiliary_loss
@@ -3439,6 +3443,14 @@ def worker(gpu, cfg):
         gpu_name=gpu_name,
         enabled=hw_monitor_enabled,
     )
+    teacher_kind = detect_teacher_kind(model) if cfg.model_name in CLEAN_ROUTE_MODELS else None
+    step_timer = StepForwardTimer(
+        device=torch.device("cuda", gpu) if torch.cuda.is_available() else torch.device("cpu"),
+        rank=cfg.rank,
+        world_size=cfg.world_size,
+        teacher_kind=teacher_kind,
+        enabled=hw_monitor_enabled and teacher_kind is not None,
+    )
 
     model = DistributedDataParallel(model, device_ids=[gpu])
 
@@ -3482,6 +3494,8 @@ def worker(gpu, cfg):
     accum_loss_dict = None
     hw_monitor.reset_window()
     while step < cfg.num_steps:
+        if accum_steps == 0:
+            step_timer.begin_step(active=(step % max(1, int(cfg.log_interval)) == 0))
         # read batch
         t_data_start = time.perf_counter()
         try:
@@ -3494,9 +3508,12 @@ def worker(gpu, cfg):
             resumable_batch_sampler.set_start_batch(0)
             image_rank_iter = iter(image_dataloader)
             img_batch = next(image_rank_iter)
-        hw_monitor.record_data_time(time.perf_counter() - t_data_start)
+        data_elapsed = time.perf_counter() - t_data_start
+        hw_monitor.record_data_time(data_elapsed)
+        step_timer.record_data_time(data_elapsed)
         sampler_batch_offset += 1
         data_batches_seen += 1
+        step_timer.begin_microbatch_compute()
 
         if cfg.use_pre_latents:
             rank_img_paths, rank_img_y, rank_img_z = img_batch
@@ -3578,8 +3595,9 @@ def worker(gpu, cfg):
                 global_seed, step, accum_steps, cfg.rank, z.device
             )
 
-        with amp.autocast(dtype=cfg.param_dtype, enabled=use_amp):
-            model_output = model(noised_z_in, t, **arg_c)
+        with step_timer.instrument_model(model.module):
+            with amp.autocast(dtype=cfg.param_dtype, enabled=use_amp):
+                model_output = model(noised_z_in, t, **arg_c)
         
         loss_dict = {}
         loss_dict["loss"] = 0
@@ -3668,8 +3686,10 @@ def worker(gpu, cfg):
         accum_loss_dict = accumulate_loss_dict(accum_loss_dict, loss_dict)
         accum_steps += 1
 
-        backward_with_auxiliary_loss(loss, scaler, cfg.grad_mix)
+        with step_timer.measure_backward():
+            backward_with_auxiliary_loss(loss, scaler, cfg.grad_mix)
         if accum_steps < cfg.grad_mix:
+            step_timer.end_microbatch_compute()
             continue
 
         logged_loss_dict = average_loss_dict(accum_loss_dict, accum_steps)
@@ -3696,21 +3716,23 @@ def worker(gpu, cfg):
                 + logged_loss_dict["clean_route_contrastive_loss"]
             ).detach()
 
-        scaler.unscale_(optimizer)
-        grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-        logged_loss_dict["grad_norm_preclip"] = (
-            grad_norm.detach().float()
-            if torch.is_tensor(grad_norm)
-            else torch.tensor(float(grad_norm), dtype=torch.float32)
-        )
-        scaler.step(optimizer)
-        scaler.update()
-        # Update noise expert as EMA of shared expert (if model supports it)
-        if hasattr(model.module, 'update_noise_expert_ema'):
-            model.module.update_noise_expert_ema()
-        optimizer.zero_grad(set_to_none=True)
-        update_ema(model_ema, model.module)
+        with step_timer.measure_optimizer():
+            scaler.unscale_(optimizer)
+            grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            logged_loss_dict["grad_norm_preclip"] = (
+                grad_norm.detach().float()
+                if torch.is_tensor(grad_norm)
+                else torch.tensor(float(grad_norm), dtype=torch.float32)
+            )
+            scaler.step(optimizer)
+            scaler.update()
+            # Update noise expert as EMA of shared expert (if model supports it)
+            if hasattr(model.module, 'update_noise_expert_ema'):
+                model.module.update_noise_expert_ema()
+            optimizer.zero_grad(set_to_none=True)
+            update_ema(model_ema, model.module)
 
+        step_timing_metrics = step_timer.finish_step(grad_mix=accum_steps)
         # Record step completion and log AFTER optimizer step + EMA update so
         # step-0 AdamW state allocation and EMA warmup never leak into window 1 MFU.
         hw_monitor.record_step_complete(step, log_interval=cfg.log_interval)
@@ -3720,6 +3742,8 @@ def worker(gpu, cfg):
                 ram_cache=getattr(img_dataset, "ram_cache", None) if cfg.use_pre_latents else None
             )
             logging.info(format_loss_log(epoch, step, logged_loss_dict, hw_metrics=hw_metrics))
+            if cfg.rank == 0 and step_timing_metrics:
+                logging.info(format_step_timing_log(step, step_timing_metrics))
         if cfg.rank == 0:
             if cfg.model_name in REGCOMBO_MODELS and step % cfg.log_interval == 0:
                 # The norm before clipping: an expert term that dominates the
@@ -3729,6 +3753,8 @@ def worker(gpu, cfg):
             if step % cfg.log_interval == 0:
                 if hw_metrics:
                     write_hw_metrics_to_tensorboard(writer, hw_metrics, step)
+                if step_timing_metrics:
+                    write_step_timing_to_tensorboard(writer, step_timing_metrics, step)
                 # lsreg: log realized mean label-smoothing epsilon (for fixed-vs-dynamic deconfounding);
                 # no-op for models whose blocks don't expose last_mean_eps.
                 _ls_eps = [m.last_mean_eps for m in model.module.modules()
