@@ -1,0 +1,7 @@
+实验 / Experiment: L_baseline
+model_name: ProMoE_TC_L  |  config: configs/004_ProMoE_L_baseline.yaml
+基线 / Baseline: 基础 ProMoE-TC L（depth=24、12 个交错 MoE block、12 个 routed expert、moe_intermediate_size=2048、shared expert、dedicated uncond expert 与路由对比学习）。直接父变体 / Parent: 基础 ProMoE-TC。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. L 规模同环境基线 / Same-environment L baseline。无 `clean_route` 或 `corr_router` 改动，采用预编码 ImageNet latent（`use_encoded_latents: true`、`latent_data_path: /mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz`），每步仅 1 次前向，为全部 L 规模消融补齐同代码/同环境的 300K 与 500K 基线（ICLR 2026 Table 3 仅报告 500K FID 11.61 / 2.79）。
+2. 四卡从零训练与双阶段无门槛评估 / Training and evaluation。global batch 256、seed 0、lr 1e-4、workers 16，输出写入 outputs/ProMoE_TC_L/004_ProMoE_L_baseline/。L 规模无 300K FID 停机门槛：300K 以 250 步采样评估 CFG 1.0/1.5（各 50K）且指标有效后，直接续训自身至 500K 并复评。

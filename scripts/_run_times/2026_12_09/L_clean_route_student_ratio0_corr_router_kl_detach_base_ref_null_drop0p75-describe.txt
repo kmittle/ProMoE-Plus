@@ -1,0 +1,8 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p75
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p75.yaml
+基线 / Baseline: 基础 ProMoE-TC L（depth=24、12 个交错 MoE block、原型余弦 token 路由、shared expert 与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p75（同配置的 B 规模对照）及 L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. L 规模 detach-base KL + 真实干净图 teacher / L-scale clean teacher with detach-base KL。使用 `ProMoE_TC_L_clean_route_corr_router`（`moe_intermediate_size: 2048`、`shared_expert_intermediate_size: 2048`），`teacher_input: clean`、`teacher_sigma_ratio: 0.0` 从真实干净 latent 在 t=0 生成无修正路由目标，并与 Pass 2 参考前向合批（每步共 3 次前向）；KL 采用 `align_detach_base: true`（`align_lam: 0.0005`、`align_temperature: 0.07`、`align_block_reduction: sum`）。
+2. null-class 参考概率 0.75 / Null-class reference dropout p=0.75。`corr_router_config.reference_dropout_mode: null_class`、`no_reference_prob: 0.75`、`zero_reference_at_t1000: true`：Pass 1 用真实类别回推 `x_prev`，Pass 2 对 75% 条件样本改用 `UNCOND_LABEL=1000` 生成参考并保留 `sigma_ref`；在 L 规模 2x2 矩阵中横向对照 `estimated 0.75`、纵向对照 `clean 0.25`。
+3. 四卡从零训练与双阶段无门槛评估 / Training and evaluation。输出写入 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p75/。300K 与 500K 均以 `corr_reference_velocity: cfg`、250 步评估 CFG 1.0/1.5（各 50K）；L 规模无 300K FID 停机门槛，有效评估 300K 后直接续训自身至 500K。
