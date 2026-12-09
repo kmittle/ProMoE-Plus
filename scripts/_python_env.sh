@@ -6,7 +6,7 @@
 # PROMOE_ALLOW_LOCAL_FALLBACK=1; ordinary experiment wrappers fail before
 # touching an output bucket when the pinned environment is unavailable.
 
-PROMOE_TRAIN_PYTHON="/mnt/workspace/yujie/.conda/envs/promoe/bin/python"
+PROMOE_TRAIN_PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"
 PROMOE_EVAL_PYTHON="/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python"
 
 if [[ ! -x "$PROMOE_TRAIN_PYTHON" || ! -x "$PROMOE_EVAL_PYTHON" ]]; then
@@ -17,7 +17,7 @@ if [[ ! -x "$PROMOE_TRAIN_PYTHON" || ! -x "$PROMOE_EVAL_PYTHON" ]]; then
         echo "Set PROMOE_ALLOW_LOCAL_FALLBACK=1 only for an explicitly audited local deployment." >&2
         return 1 2>/dev/null || exit 1
     fi
-    local_train="/home/dev/miniforge3/envs/promoe/bin/python"
+    local_train="/home/dev/miniforge3/envs/promoe_gemm/bin/python"
     local_eval="/home/dev/miniforge3/envs/fid_eval/bin/python"
     if [[ ! -x "$local_train" || ! -x "$local_eval" ]]; then
         echo "ERROR: explicit local fallback was requested but its interpreters are unavailable." >&2

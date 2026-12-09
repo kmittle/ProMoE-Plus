@@ -3,7 +3,7 @@
 # Idempotent one-shot environment installer for ProMoE-Plus GPU servers.
 #
 # Sets up:
-#   1. Training / sampling env (default: `promoe`, Python 3.10, PyTorch 2.9.1 +
+#   1. Training / sampling env (default: `promoe_gemm`, Python 3.10, PyTorch 2.9.1 +
 #      CUDA 12.8 + Triton 3.5.1): supports A100/A800 (SM80) via unpadded Triton
 #      Grouped GEMM, H100/H800/H200 (SM90) via CUTLASS 3.x torch._grouped_mm
 #      (with Triton fallback), and B200 (SM100) seamlessly without reinstalling.
@@ -28,7 +28,7 @@
 #                               If omitted, uses /mnt/workspace/yujie/.conda/envs
 #                               when /mnt/workspace/yujie/.conda exists & is writable,
 #                               otherwise uses the active conda installation's envs dir.
-#   --train-env NAME            Training conda env name (default: promoe)
+#   --train-env NAME            Training conda env name (default: promoe_gemm)
 #   --eval-env NAME             Evaluation conda env name (default: fid_eval)
 #   --pip-index-url URL         Optional PyPI mirror URL (env: PROMOE_PIP_INDEX_URL)
 #   --with-preprocess           Also install pyarrow (<22 for Py3.10) for parquet prep
@@ -48,7 +48,7 @@ CALLER_PWD="$(pwd)"
 MODE="all"
 CUDA_FLAVOR="${PROMOE_CUDA_FLAVOR:-cu128}"
 ENVS_DIR="${PROMOE_CONDA_ENVS_DIR:-}"
-TRAIN_ENV="${PROMOE_TRAIN_ENV_NAME:-promoe}"
+TRAIN_ENV="${PROMOE_TRAIN_ENV_NAME:-promoe_gemm}"
 EVAL_ENV="${PROMOE_EVAL_ENV_NAME:-fid_eval}"
 PIP_INDEX_URL="${PROMOE_PIP_INDEX_URL:-}"
 WITH_PREPROCESS=0

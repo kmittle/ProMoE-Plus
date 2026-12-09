@@ -121,9 +121,9 @@ class RequirementsAndSetupEnvTests(unittest.TestCase):
             self.assertIn(f"conda          = {fake_conda}", proc_fn.stdout)
             deploy_conda_dir = Path("/mnt/workspace/yujie/.conda")
             if deploy_conda_dir.is_dir() and os.access(deploy_conda_dir, os.W_OK):
-                expected_train_prefix = "/mnt/workspace/yujie/.conda/envs/promoe"
+                expected_train_prefix = "/mnt/workspace/yujie/.conda/envs/promoe_gemm"
             else:
-                expected_train_prefix = f"{tmpdir}/base/envs/promoe"
+                expected_train_prefix = f"{tmpdir}/base/envs/promoe_gemm"
             self.assertIn(f"train_prefix   = {expected_train_prefix}", proc_fn.stdout)
 
     def test_setup_env_dry_run_modes_cuda_flavors_redaction_and_relative_envs_dir(self):
@@ -159,11 +159,11 @@ class RequirementsAndSetupEnvTests(unittest.TestCase):
                 for line in out.splitlines()
                 if line.startswith("[setup_env] + ") and " -IB -c " not in line
             ]
-            self.assertIn("Verifying promoe imports & MoE Grouped GEMM capability...", out)
+            self.assertIn("Verifying promoe_gemm imports & MoE Grouped GEMM capability...", out)
             self.assertIn("Verifying fid_eval imports...", out)
             self.assertTrue(
                 any(
-                    argv[1:] == ["create", "-p", f"{envs_dir}/promoe", "python=3.10", "pip", "-y"]
+                    argv[1:] == ["create", "-p", f"{envs_dir}/promoe_gemm", "python=3.10", "pip", "-y"]
                     for argv in cmd_argvs
                 ),
                 msg=f"Relative --envs-dir did not resolve against caller cwd:\n{out}",
@@ -263,7 +263,7 @@ exit 0
 
             envs_dir = tmp / "custom_envs"
             env = _clean_env(CONDA_EXE=str(stub_conda))
-            # 1. First run: creates both promoe and fid_eval from scratch (invoked from /tmp).
+            # 1. First run: creates both promoe_gemm and fid_eval from scratch (invoked from /tmp).
             proc1 = subprocess.run(
                 [
                     "bash",
@@ -281,7 +281,7 @@ exit 0
                 timeout=30,
             )
             self.assertEqual(proc1.returncode, 0, msg=f"STDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}")
-            self.assertTrue((envs_dir / "promoe" / "bin" / "python").is_file())
+            self.assertTrue((envs_dir / "promoe_gemm" / "bin" / "python").is_file())
             self.assertTrue((envs_dir / "fid_eval" / "bin" / "python").is_file())
 
             log_lines = log_file.read_text(encoding="utf-8").splitlines()
@@ -395,9 +395,9 @@ exit 0
             )
             self.assertNotEqual(proc_bad.returncode, 0)
             self.assertEqual(log_file.read_text(encoding="utf-8").strip(), "")
-            self.assertTrue((envs_dir / "promoe" / "bin" / "python").is_file())
+            self.assertTrue((envs_dir / "promoe_gemm" / "bin" / "python").is_file())
 
-            # 4. --recreate on --train-only removes and recreates promoe only.
+            # 4. --recreate on --train-only removes and recreates promoe_gemm only.
             log_file.write_text("", encoding="utf-8")
             proc2 = subprocess.run(
                 [
@@ -416,8 +416,8 @@ exit 0
             )
             self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
             log_lines2 = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any(f"CONDA env remove -p {envs_dir}/promoe -y" in l for l in log_lines2))
-            self.assertTrue(any(f"CONDA create -p {envs_dir}/promoe python=3.10 pip -y" in l for l in log_lines2))
+            self.assertTrue(any(f"CONDA env remove -p {envs_dir}/promoe_gemm -y" in l for l in log_lines2))
+            self.assertTrue(any(f"CONDA create -p {envs_dir}/promoe_gemm python=3.10 pip -y" in l for l in log_lines2))
             self.assertFalse(any("fid_eval" in l for l in log_lines2))
 
     def test_embedded_python_snippets_parse_and_execute_cleanly(self):
@@ -452,7 +452,7 @@ exit 0
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 envs_dir = tmp / "envs"
-                py_wrap = envs_dir / "promoe" / "bin" / "python"
+                py_wrap = envs_dir / "promoe_gemm" / "bin" / "python"
                 py_wrap.parent.mkdir(parents=True)
                 py_wrap.write_text(
                     f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} \"$@\"\n",
@@ -570,6 +570,66 @@ exit 0
             for secret in ("secret_nl", "secret_ws"):
                 self.assertNotIn(secret, proc.stdout)
                 self.assertNotIn(secret, proc.stderr)
+
+    def test_python_env_template_and_active_scripts_align_with_promoe_gemm(self):
+        setup_text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('TRAIN_ENV="${PROMOE_TRAIN_ENV_NAME:-promoe_gemm}"', setup_text)
+        self.assertIn('EVAL_ENV="${PROMOE_EVAL_ENV_NAME:-fid_eval}"', setup_text)
+
+        py_env_text = (REPO_ROOT / "scripts" / "_python_env.sh").read_text(encoding="utf-8")
+        self.assertIn('PROMOE_TRAIN_PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"', py_env_text)
+        self.assertIn('PROMOE_EVAL_PYTHON="/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python"', py_env_text)
+        self.assertIn('local_train="/home/dev/miniforge3/envs/promoe_gemm/bin/python"', py_env_text)
+        self.assertIn('local_eval="/home/dev/miniforge3/envs/fid_eval/bin/python"', py_env_text)
+
+        prep_text = (REPO_ROOT / "preprocess" / "prepare_imagenet.sh").read_text(encoding="utf-8")
+        self.assertIn('PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"', prep_text)
+
+        skill_text = (REPO_ROOT / ".agents" / "skills" / "new-experiment" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python", skill_text)
+        self.assertIn("/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python", skill_text)
+
+        for rel in (
+            "scripts/template.sh",
+            "scripts/corr_router/_L_corr_router_train_sample_eval.sh",
+            "scripts/corr_router/_reference_dropout_train_sample_eval.sh",
+            "scripts/run_L_baseline_train_sample_eval.sh",
+        ):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn('source "${REPO_ROOT}/scripts/_python_env.sh"', txt, msg=rel)
+            self.assertNotIn("/envs/promoe/", txt, msg=rel)
+
+        # Every non-archived shell script sourcing _python_env.sh must not carry stale promoe wording.
+        sourced_count = 0
+        for sh in sorted((REPO_ROOT / "scripts").rglob("*.sh")):
+            if "_archived_scripts" in sh.parts:
+                continue
+            txt = sh.read_text(encoding="utf-8")
+            if "_python_env.sh" not in txt:
+                continue
+            sourced_count += 1
+            rel = str(sh.relative_to(REPO_ROOT))
+            self.assertNotIn("/envs/promoe/", txt, msg=rel)
+            self.assertNotIn("install it in the promoe environment", txt, msg=rel)
+            self.assertNotIn("conda envs: promoe (train/sample)", txt, msg=rel)
+        self.assertGreater(sourced_count, 50)
+
+        for doc_rel in (
+            "AGENTS.md",
+            "CLAUDE.md",
+            "README.md",
+            "doc/ProMoE-REPA.md",
+            ".agents/skills/new-experiment/SKILL.md",
+            ".agents/skills/check/SKILL.md",
+            ".agents/skills/check-cc/SKILL.md",
+            ".agents/skills/inspect/SKILL.md",
+            ".agents/skills/inspect-cc/SKILL.md",
+            ".claude/skills/new-experiment/SKILL.md",
+        ):
+            txt = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+            self.assertIn("promoe_gemm", txt, msg=doc_rel)
+            self.assertNotIn("/mnt/workspace/yujie/.conda/envs/promoe/", txt, msg=doc_rel)
+            self.assertNotIn("promoe/fid_eval", txt, msg=doc_rel)
 
 
 if __name__ == "__main__":

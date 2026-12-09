@@ -23,7 +23,7 @@
 # every CFG already has a valid evaluation is not sampled again.
 #
 # Prerequisites:
-#   - conda envs: promoe (train/sample), fid_eval (evaluation), pinned in
+#   - conda envs: promoe_gemm (train/sample), fid_eval (evaluation), pinned in
 #     scripts/_python_env.sh
 #   - A100 80GB or equivalent
 #
@@ -55,7 +55,7 @@ fi
 PYTHON="${PROMOE_TRAIN_PYTHON}"
 PYTHON_EVAL="${PROMOE_EVAL_PYTHON}"
 if ! "$PYTHON" -c 'import yaml' >/dev/null 2>&1; then
-    echo "ERROR: ${PYTHON} cannot import PyYAML; install it in the promoe environment" >&2
+    echo "ERROR: ${PYTHON} cannot import PyYAML; install it in the promoe_gemm environment" >&2
     exit 1
 fi
 

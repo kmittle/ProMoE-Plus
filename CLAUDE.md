@@ -10,7 +10,7 @@ ProMoE-Plus implements **ProMoE** (ICLR 2026), a Mixture-of-Experts framework fo
 
 ### Environment Setup
 ```bash
-conda create -n promoe python=3.10 -y && conda activate promoe
+conda create -n promoe_gemm python=3.10 -y && conda activate promoe_gemm
 pip install -r requirements.txt
 ```
 
@@ -483,8 +483,8 @@ contracts are in `AGENTS.md` and `doc/design-todo.md`; launch table:
 - **Gate/metric predicates live in `scripts/_eval_metric_helpers.sh`** (`promoe_eval_file_metrics_valid`, `promoe_eval_file_fid`, …). They parse the evaluator's `FID:` / `Inception Score:` lines strictly so a malformed value can never be coerced to `0` and read as a passing gate. Reuse them instead of writing a fresh `awk` one-liner.
 - **Queue / supervisor scripts** (e.g. `scripts/capacity_combo/hrop_gate_then_q0p4.sh`) chain arms across GPU groups: they require an attached tmux session, hold a kernel-owned `flock` so only one supervisor runs per repo, open one tmux window per experiment, and advance only when the preceding wrappers exit. They never background with `&`.
 - **When creating a new script**, only two things need changing from template.sh: the `CONFIG` path and `LOG` filename. Also change the training entrypoint in the train step (`train_with_repa.py`, `train_with_MoS_repa.py`, or `train.py`) to match the model family.
-- End-to-end scripts under `scripts/` use **absolute python paths** (`/mnt/workspace/yujie/.conda/envs/promoe/bin/python`, pinned in `scripts/_python_env.sh`) instead of `conda activate` for company server compatibility.
-- Training/sampling uses the `promoe` env; evaluation uses the `fid_eval` env.
+- End-to-end scripts under `scripts/` use **absolute python paths** (`/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python`, pinned in `scripts/_python_env.sh`) instead of `conda activate` for company server compatibility.
+- Training/sampling uses the `promoe_gemm` env; evaluation uses the `fid_eval` env.
 - **Run-time wrappers (`scripts/_run_times/<date>/`)**: experiments are launched through thin per-date wrapper scripts that **claim their GPUs at launch time**, so the same script runs on a 4-GPU machine and an 8-GPU machine without editing anything. Two-step flow whenever you "write an experiment script":
   1. Create the semantic script `scripts/<family>/run_<...>.sh` as usual (template.sh-based) — unchanged from before.
   2. Write the run-time wrapper with `scripts/_run_times/new_run.sh --script scripts/<family>/run_<...>.sh --gpus N [--date YYYY_MM_DD] [--desc <name>] [--dry-run]`. `--gpus N` is how many GPUs this experiment uses for DDP (any positive integer). It writes a placeholder `gpu_ids` of the first N ids into that experiment's YAML and creates `scripts/_run_times/<date>/<desc>.sh`, a wrapper that claims N idle GPUs at launch and `exec`s the semantic script.

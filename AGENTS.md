@@ -303,8 +303,8 @@ active H/R/O/P matrix.
 Create training env:
 
 ```bash
-conda create -n promoe python=3.10 -y
-conda activate promoe
+conda create -n promoe_gemm python=3.10 -y
+conda activate promoe_gemm
 pip install -r requirements.txt
 ```
 
@@ -492,7 +492,7 @@ bash scripts/run_all_infer_eval_500K.sh
 
 ### Shell Script Convention
 
-When adding any new train + sample + eval all-in-one `.sh` wrapper, start from the current `scripts/template.sh`; this is required for compatibility with the experiment server. Read `CLAUDE.md`'s "Shell Script Convention" alongside this section. Source `scripts/_python_env.sh` for the pinned absolute interpreters (`/mnt/workspace/yujie/.conda/envs/promoe/bin/python` and `/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python`). Do not re-hardcode them or rely on `conda activate` at runtime.
+When adding any new train + sample + eval all-in-one `.sh` wrapper, start from the current `scripts/template.sh`; this is required for compatibility with the experiment server. Read `CLAUDE.md`'s "Shell Script Convention" alongside this section. Source `scripts/_python_env.sh` for the pinned absolute interpreters (`/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python` and `/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python`). Do not re-hardcode them or rely on `conda activate` at runtime.
 
 Template-specific requirements:
 
@@ -626,7 +626,7 @@ No dedicated `tests/` directory. Use smoke checks aligned to your change surface
 - End-to-end REPA-DYNA smoke check: run one wrapper in `scripts/dynamic_repa/` and verify train/sample/eval logs are produced.
 - End-to-end MoS-REPA smoke check: run `bash scripts/MoS_repa/run_B_repa_mos_train_sample_eval.sh` and verify train/sample/eval logs are produced.
 - Cross-alignment / monitoring changes: run `bash tb_smoke_200/run_all.sh` or `bash tb_smoke_500/run_all.sh` and verify `monitor/` TensorBoard scalars are emitted.
-- One-click experimental wrappers take their interpreters the way `scripts/template.sh` does: `source scripts/_python_env.sh`, which pins `/mnt/workspace/yujie/.conda/envs/promoe/bin/python` for training/sampling and `/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python` for evaluation and fails before any output bucket is touched when they are missing. Do not re-hardcode the paths.
+- One-click experimental wrappers take their interpreters the way `scripts/template.sh` does: `source scripts/_python_env.sh`, which pins `/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python` for training/sampling and `/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python` for evaluation and fails before any output bucket is touched when they are missing. Do not re-hardcode the paths.
 - When writing a new training + sampling + evaluation three-in-one shell script, start from `scripts/template.sh`, preserve its interpreter-launch pattern and its `PROMOE_GPU_IDS_OVERRIDE` / `PROMOE_RESUME` handling, swap the training entrypoint as needed (`train.py`, `train_with_repa.py`, `train_with_MoS_repa.py`, or `train_with_mae.py`), and do not replace it with `conda activate`; otherwise the script may fail on the experiment server.
 - For new analysis entrypoints, add a matching `analyses/<basename>.md` usage guide and keep shared logic in a subpackage under `analyses/` rather than embedding everything in the root script.
 

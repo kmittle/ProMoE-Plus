@@ -55,7 +55,7 @@ and the **training entrypoint** in the train step to match the model family. Kee
 
 ## Step 3 — Validate (no real runs)
 - `python -m py_compile` on every new/edited `.py` (model file + any edited training script).
-- `python -c "from models.models_<X> import *"` for each new model file (catches import-time errors). This needs the `promoe` env (it imports `torch`); if `torch` isn't importable in the current shell, fall back to `py_compile`-only and say so rather than reporting a false failure.
+- `python -c "from models.models_<X> import *"` for each new model file (catches import-time errors). This needs the `promoe_gemm` env on GPU servers (or the local `promoe` CPU env on the authoring box, since it imports `torch`); if `torch` isn't importable in the current shell, fall back to `py_compile`-only and say so rather than reporting a false failure.
 - **Four-way consistency**: the new `model_name` exists in exactly the intended `model_dict`; its
   `config_key` is defined in `config.py`; the config's `model_name` matches; the run script's
   `CONFIG=` resolves and its training entrypoint matches the family.

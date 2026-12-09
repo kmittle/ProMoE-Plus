@@ -10,7 +10,7 @@
 #   for XL-scale models even on A100 80GB.
 #
 # Prerequisites:
-#   - conda envs: promoe (train/sample), promoe_eval (evaluation)
+#   - conda envs: promoe_gemm (train/sample), fid_eval (evaluation), pinned in scripts/_python_env.sh
 #   - A100 80GB or equivalent
 #
 
@@ -37,7 +37,7 @@ PYTHON_EVAL="${PROMOE_EVAL_PYTHON}"
     exit 1
 }
 if ! "$PYTHON" -c 'import yaml' >/dev/null 2>&1; then
-    echo "ERROR: ${PYTHON} cannot import PyYAML; install it in the promoe environment" >&2
+    echo "ERROR: ${PYTHON} cannot import PyYAML; install it in the promoe_gemm environment" >&2
     exit 1
 fi
 readarray -t YAML_INFO < <("$PYTHON" - "$CONFIG" <<'PY'

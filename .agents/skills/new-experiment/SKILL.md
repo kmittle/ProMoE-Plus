@@ -87,7 +87,7 @@ Unless the experiment genuinely requires extra orchestration, change only:
 
 Preserve `set -euo pipefail`, `SCRIPT_DIR` / `REPO_ROOT`, inline Python YAML parsing, the sequential train-stop-sample/eval-resume loop, `find ... -name images | sort -V`, the `PROMOE_GPU_IDS_OVERRIDE` / `PROMOE_RESUME` handling, and the fixed interpreters, which the template takes from `source scripts/_python_env.sh` (do not re-hardcode them):
 
-- `/mnt/workspace/yujie/.conda/envs/promoe/bin/python` for training and sampling;
+- `/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python` for training and sampling;
 - `/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python` for evaluation.
 
 Preserve the complete shell contract in `AGENTS.md`'s "Shell Script Convention": create the log parent, keep file logs free of ANSI colours, retain strict metric helpers and `log_code_version`, preserve the parsed-field count check, and keep the temporary config's basename. Every phase sets `resume_checkpoint: True`; intermediate phases use `step + 1`, and the final phase uses the original `num_steps`. Fresh launches require an empty bucket; `PROMOE_RESUME=1` requires this run's own checkpoints and skips only completed work with valid metrics. GPU overrides must reach the temporary training config, sampling, and evaluation without changing world size.
