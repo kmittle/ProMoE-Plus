@@ -36,7 +36,7 @@ bash scripts/setup_env.sh
 
 路径说明：
 
-- 如果服务器存在且可写 `/mnt/workspace/yujie/.conda`，脚本会自动装到 `/mnt/workspace/yujie/.conda/envs/{promoe_gemm,fid_eval}`，与 `scripts/_python_env.sh` 严格匹配。
+- 如果服务器存在且可写 `/mnt/data2/yujie/.conda`，脚本会自动装到 `/mnt/data2/yujie/.conda/envs/{promoe_gemm,fid_eval}`，与 `scripts/_python_env.sh` 严格匹配。
 - 非标准机器如果装在其它目录，默认实验脚本会拒跑防误用；只有在明确审核过的本地/临时机器上，才通过 `PROMOE_ALLOW_LOCAL_FALLBACK=1` 放行。
 
 ### 第 3 步：确认预编码 Latent 数据集位置
@@ -162,16 +162,16 @@ nvidia-smi
 ls -la /tmp/promoe_gpu_claims
 
 # 3. 测新机器的 MoE Grouped GEMM 算子正确性与加速比
-/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python scripts/bench_moe_grouped_gemm.py
+/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python scripts/bench_moe_grouped_gemm.py
 
 # 4. 校验配置文件输出桶是否冲突（新建或重跑实验前必跑）
-/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python scripts/check_output_dir.py --config <yaml>
+/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python scripts/check_output_dir.py --config <yaml>
 ```
 
 ### 常见报错速查
 
 - **`required experiment-server interpreters are unavailable`**
-  先跑 `bash scripts/setup_env.sh` 装好 `/mnt/workspace/yujie/.conda/envs/{promoe_gemm,fid_eval}`。
+  先跑 `bash scripts/setup_env.sh` 装好 `/mnt/data2/yujie/.conda/envs/{promoe_gemm,fid_eval}`。
 - **`ERROR: need N idle GPU(s), found M`**
   用 `nvidia-smi` 看是否真有卡被占；如果确定是已死进程残留的锁，脚本会自动按 PID 覆盖，也可用 `PROMOE_GPU_IDS_OVERRIDE` 手动指定空闲卡。
 - **`training-from-scratch output bucket is not empty`**

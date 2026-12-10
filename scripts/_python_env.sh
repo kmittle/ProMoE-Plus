@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Canonical interpreters for experiment-server runs.
 #
-# The /mnt/workspace paths are the required deployment paths.  A different
+# The /mnt/data2 paths are the required deployment paths.  A different
 # interpreter is accepted only when a local caller explicitly opts in with
 # PROMOE_ALLOW_LOCAL_FALLBACK=1; ordinary experiment wrappers fail before
 # touching an output bucket when the pinned environment is unavailable.
 
-PROMOE_TRAIN_PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"
-PROMOE_EVAL_PYTHON="/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python"
+PROMOE_TRAIN_PYTHON="/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python"
+PROMOE_EVAL_PYTHON="/mnt/data2/yujie/.conda/envs/fid_eval/bin/python"
 
 if [[ ! -x "$PROMOE_TRAIN_PYTHON" || ! -x "$PROMOE_EVAL_PYTHON" ]]; then
     if [[ "${PROMOE_ALLOW_LOCAL_FALLBACK:-0}" != "1" ]]; then

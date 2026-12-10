@@ -119,9 +119,9 @@ class RequirementsAndSetupEnvTests(unittest.TestCase):
             )
             self.assertEqual(proc_fn.returncode, 0, msg=proc_fn.stderr)
             self.assertIn(f"conda          = {fake_conda}", proc_fn.stdout)
-            deploy_conda_dir = Path("/mnt/workspace/yujie/.conda")
+            deploy_conda_dir = Path("/mnt/data2/yujie/.conda")
             if deploy_conda_dir.is_dir() and os.access(deploy_conda_dir, os.W_OK):
-                expected_train_prefix = "/mnt/workspace/yujie/.conda/envs/promoe_gemm"
+                expected_train_prefix = "/mnt/data2/yujie/.conda/envs/promoe_gemm"
             else:
                 expected_train_prefix = f"{tmpdir}/base/envs/promoe_gemm"
             self.assertIn(f"train_prefix   = {expected_train_prefix}", proc_fn.stdout)
@@ -577,17 +577,17 @@ exit 0
         self.assertIn('EVAL_ENV="${PROMOE_EVAL_ENV_NAME:-fid_eval}"', setup_text)
 
         py_env_text = (REPO_ROOT / "scripts" / "_python_env.sh").read_text(encoding="utf-8")
-        self.assertIn('PROMOE_TRAIN_PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"', py_env_text)
-        self.assertIn('PROMOE_EVAL_PYTHON="/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python"', py_env_text)
+        self.assertIn('PROMOE_TRAIN_PYTHON="/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python"', py_env_text)
+        self.assertIn('PROMOE_EVAL_PYTHON="/mnt/data2/yujie/.conda/envs/fid_eval/bin/python"', py_env_text)
         self.assertIn('local_train="/home/dev/miniforge3/envs/promoe_gemm/bin/python"', py_env_text)
         self.assertIn('local_eval="/home/dev/miniforge3/envs/fid_eval/bin/python"', py_env_text)
 
         prep_text = (REPO_ROOT / "preprocess" / "prepare_imagenet.sh").read_text(encoding="utf-8")
-        self.assertIn('PYTHON="/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python"', prep_text)
+        self.assertIn('PYTHON="/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python"', prep_text)
 
         skill_text = (REPO_ROOT / ".agents" / "skills" / "new-experiment" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("/mnt/workspace/yujie/.conda/envs/promoe_gemm/bin/python", skill_text)
-        self.assertIn("/mnt/workspace/yujie/.conda/envs/fid_eval/bin/python", skill_text)
+        self.assertIn("/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python", skill_text)
+        self.assertIn("/mnt/data2/yujie/.conda/envs/fid_eval/bin/python", skill_text)
 
         for rel in (
             "scripts/template.sh",
@@ -628,7 +628,8 @@ exit 0
         ):
             txt = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
             self.assertIn("promoe_gemm", txt, msg=doc_rel)
-            self.assertNotIn("/mnt/workspace/yujie/.conda/envs/promoe/", txt, msg=doc_rel)
+            self.assertNotIn("/mnt/workspace/yujie/.conda/envs/", txt, msg=doc_rel)
+            self.assertNotIn("/mnt/data2/yujie/.conda/envs/promoe/", txt, msg=doc_rel)
             self.assertNotIn("promoe/fid_eval", txt, msg=doc_rel)
 
 

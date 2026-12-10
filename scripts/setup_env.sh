@@ -25,8 +25,8 @@
 #                               torch & torchvision from download.pytorch.org/whl/.
 #   --envs-dir DIR              Install environments at DIR/<train-env> and
 #                               DIR/<eval-env> (env: PROMOE_CONDA_ENVS_DIR).
-#                               If omitted, uses /mnt/workspace/yujie/.conda/envs
-#                               when /mnt/workspace/yujie/.conda exists & is writable,
+#                               If omitted, uses /mnt/data2/yujie/.conda/envs
+#                               when /mnt/data2/yujie/.conda exists & is writable,
 #                               otherwise uses the active conda installation's envs dir.
 #   --train-env NAME            Training conda env name (default: promoe_gemm)
 #   --eval-env NAME             Evaluation conda env name (default: fid_eval)
@@ -183,6 +183,9 @@ find_conda() {
         return 0
     fi
     local candidates=(
+        "/mnt/data2/yujie/.conda/bin/conda"
+        "/mnt/data2/yujie/miniforge3/bin/conda"
+        "/mnt/data2/yujie/miniconda3/bin/conda"
         "/mnt/workspace/yujie/.conda/bin/conda"
         "/mnt/workspace/yujie/miniforge3/bin/conda"
         "/mnt/workspace/yujie/miniconda3/bin/conda"
@@ -232,8 +235,8 @@ resolve_envs_dir() {
         echo "${resolved%/}"
         return 0
     fi
-    if [[ -d "/mnt/workspace/yujie/.conda" && -w "/mnt/workspace/yujie/.conda" ]]; then
-        echo "/mnt/workspace/yujie/.conda/envs"
+    if [[ -d "/mnt/data2/yujie/.conda" && -w "/mnt/data2/yujie/.conda" ]]; then
+        echo "/mnt/data2/yujie/.conda/envs"
         return 0
     fi
     if [[ "$CONDA_BIN" != "conda" && -x "$CONDA_BIN" ]]; then
