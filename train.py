@@ -2595,6 +2595,52 @@ def _optimizer_group_value_matches(saved_value, current_value):
     return saved_value == current_value
 
 
+def _normalize_optimizer_group_options(optimizer, options):
+    """Normalize schema-only PyTorch cross-version Adam/AdamW group option defaults.
+
+    PyTorch 2.7+ unified AdamW under Adam and added ``decoupled_weight_decay``
+    (``True`` for AdamW, ``False`` for Adam) to every saved param group.
+    Filling the implicit semantic default ONLY when the key is absent allows
+    PyTorch <=2.6 checkpoints to resume cleanly on PyTorch >=2.7 (and vice
+    versa) while strictly rejecting explicit mismatches (for example an Adam
+    checkpoint with ``decoupled_weight_decay=False`` loaded into AdamW).
+    """
+    normalized = dict(options)
+    if 'decoupled_weight_decay' not in normalized:
+        if isinstance(optimizer, optim.AdamW):
+            normalized['decoupled_weight_decay'] = True
+        elif isinstance(optimizer, optim.Adam):
+            normalized['decoupled_weight_decay'] = False
+    return normalized
+
+
+def _describe_optimizer_option_diff(saved_options, current_options):
+    saved_keys = set(saved_options)
+    current_keys = set(current_options)
+    parts = []
+    missing = sorted(current_keys - saved_keys)
+    extra = sorted(saved_keys - current_keys)
+    mismatched = sorted(
+        key
+        for key in (saved_keys & current_keys)
+        if not _optimizer_group_value_matches(
+            saved_options[key],
+            current_options[key],
+        )
+    )
+    if missing:
+        parts.append(f"missing={missing}")
+    if extra:
+        parts.append(f"extra={extra}")
+    if mismatched:
+        details = ", ".join(
+            f"{key}: saved={saved_options[key]!r} != current={current_options[key]!r}"
+            for key in mismatched
+        )
+        parts.append(f"mismatched=[{details}]")
+    return "; ".join(parts)
+
+
 def _validate_optimizer_state_dict(optimizer, state_dict):
     if not isinstance(state_dict, dict):
         raise TypeError("optimizer_state_dict must be a mapping")
@@ -2604,6 +2650,7 @@ def _validate_optimizer_state_dict(optimizer, state_dict):
     current_groups = optimizer.state_dict()['param_groups']
     if len(saved_groups) != len(current_groups):
         raise ValueError("Optimizer parameter-group count differs")
+    adapted_groups = []
     for group_index, (saved_group, current_group) in enumerate(
         zip(saved_groups, current_groups)
     ):
@@ -2617,10 +2664,39 @@ def _validate_optimizer_state_dict(optimizer, state_dict):
         current_options = {
             key: value for key, value in current_group.items() if key != 'params'
         }
-        if not _optimizer_group_value_matches(saved_options, current_options):
-            raise ValueError(
-                f"Optimizer parameter-group {group_index} options differ"
+        normalized_saved_options = _normalize_optimizer_group_options(
+            optimizer,
+            saved_options,
+        )
+        normalized_current_options = _normalize_optimizer_group_options(
+            optimizer,
+            current_options,
+        )
+        if not _optimizer_group_value_matches(
+            normalized_saved_options,
+            normalized_current_options,
+        ):
+            diff = _describe_optimizer_option_diff(
+                normalized_saved_options,
+                normalized_current_options,
             )
+            raise ValueError(
+                f"Optimizer parameter-group {group_index} options differ ({diff})"
+            )
+        adapted_group = dict(saved_group)
+        if (
+            'decoupled_weight_decay' in current_group
+            and 'decoupled_weight_decay' not in adapted_group
+        ):
+            adapted_group['decoupled_weight_decay'] = current_group[
+                'decoupled_weight_decay'
+            ]
+        elif (
+            'decoupled_weight_decay' not in current_group
+            and 'decoupled_weight_decay' in adapted_group
+        ):
+            adapted_group.pop('decoupled_weight_decay')
+        adapted_groups.append(adapted_group)
 
     saved_state = state_dict.get('state')
     if not isinstance(saved_state, dict):
@@ -2730,6 +2806,11 @@ def _validate_optimizer_state_dict(optimizer, state_dict):
                     f"Optimizer {state_name} device for parameter {saved_id} "
                     f"is incompatible: {state_tensor.device}"
                 )
+    adapted_state_dict = dict(state_dict)
+    adapted_state_dict['param_groups'] = adapted_groups
+    return adapted_state_dict
+
+
 def load_latest_checkpoint(
     model,
     ema_model,
@@ -2814,13 +2895,16 @@ def load_latest_checkpoint(
                 ema_state,
                 'ema_model_state_dict',
             )
-            _validate_optimizer_state_dict(optimizer, optimizer_state)
+            validated_optimizer_state = _validate_optimizer_state_dict(
+                optimizer,
+                optimizer_state,
+            )
             prepared = {
                 'checkpoint': checkpoint,
                 'resume_state': resume_state,
                 'model_state': model_state,
                 'ema_state': ema_state,
-                'optimizer_state': optimizer_state,
+                'optimizer_state': validated_optimizer_state,
                 'unexpected_keys': unexpected_keys,
                 'unexpected_ema': unexpected_ema,
             }
