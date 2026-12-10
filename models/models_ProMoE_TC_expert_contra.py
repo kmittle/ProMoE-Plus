@@ -3,6 +3,10 @@ import torch.nn as nn
 from timm.models.vision_transformer import PatchEmbed
 import torch.nn.functional as F
 from .auxiliary_loss import AddAuxiliaryLoss
+from .models_ProMoE_TC import (
+    SparseMoeBlock as ConferenceSparseMoeBlock,
+    _moe_runtime_state,
+)
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
 
@@ -353,50 +357,22 @@ class SparseMoeBlock(nn.Module):
         loss = torch.exp(-pairwise_dists / self.expert_contrastive_temperature).mean()
         return loss
 
+    @property
+    def _zero_sync_contrastive(self):
+        return _moe_runtime_state(self)["zero_sync_contrastive"]
+
+    @_zero_sync_contrastive.setter
+    def _zero_sync_contrastive(self, value):
+        _moe_runtime_state(self)["zero_sync_contrastive"] = bool(value)
+
     def compute_routing_contrastive_loss(self, token_embeddings, cluster_assignments, use_top_k=False):
-        """
-        cluster_centers: [num_clusters, hidden_size]
-        token_embeddings: [num_tokens, hidden_size]
-        cluster_assignments:
-            - use_top_k=False: [num_tokens]
-            - use_top_k=True: [num_tokens, top_k]
-        """
-        cluster_centers = self.cluster_centers
-        num_clusters = cluster_centers.size(0)
-        device = cluster_centers.device
-
-        cluster_means = []
-        valid_clusters = []
-
-        for cluster_id in range(num_clusters):
-            if use_top_k:
-                mask = (cluster_assignments == cluster_id).any(dim=1)
-            else:
-                mask = (cluster_assignments == cluster_id)
-
-            if mask.sum() > 0:
-                cluster_mean = token_embeddings[mask].mean(dim=0, keepdim=True)
-                cluster_means.append(cluster_mean)
-                valid_clusters.append(cluster_id)
-
-        if len(valid_clusters) < 2:
-            return torch.tensor(0.0, device=device)
-
-        cluster_means = torch.cat(cluster_means, dim=0)  # [num_valid_clusters, hidden_size]
-        valid_centers = cluster_centers[valid_clusters]  # [num_valid_clusters, hidden_size]
-
-        centers_norm = F.normalize(valid_centers, p=2, dim=1)
-        means_norm = F.normalize(cluster_means, p=2, dim=1)
-
-        sim_matrix = centers_norm @ means_norm.T
-
-        temperature = self.routing_contrastive_temperature
-        labels = torch.arange(sim_matrix.size(0), device=device)
-        logits = sim_matrix / temperature
-
-        loss = F.cross_entropy(logits, labels)
-
-        return loss
+        """Delegate to the vectorized zero-sync conference InfoNCE implementation."""
+        return ConferenceSparseMoeBlock.compute_routing_contrastive_loss(
+            self,
+            token_embeddings,
+            cluster_assignments,
+            use_top_k=use_top_k,
+        )
 
     def _init_weights(self):
         nn.init.normal_(self.cluster_centers, mean=0.0, std=0.02)
@@ -586,8 +562,16 @@ class DiT(nn.Module):
         t = self.t_embedder(timestep)                   # (N, D)
         y, labels = self.y_embedder(y, self.training)    # (N, D)
         c = t + y                                # (N, D)
-        for block in self.blocks:
-            x = block(x, c, labels)                      # (N, T, D)
+        moe_blocks = [block.mlp for block in self.blocks if block.use_moe]
+        prev_zero_sync = [getattr(m, "_zero_sync_contrastive", False) for m in moe_blocks]
+        try:
+            for m in moe_blocks:
+                m._zero_sync_contrastive = True
+            for block in self.blocks:
+                x = block(x, c, labels)                      # (N, T, D)
+        finally:
+            for m, prev in zip(moe_blocks, prev_zero_sync):
+                m._zero_sync_contrastive = prev
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
 

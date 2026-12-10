@@ -54,8 +54,11 @@ class SparseMoeBlock(CleanCorrBlock):
         finally:
             self.set_corr_context(None)
 
-    def _correction(self, cos_sim, cond_positions, seq_len, context):
-        tokens = context["tokens"].reshape(-1, self.hidden_size)[cond_positions]
+    def _correction_for_images(self, cos_sim, cond_image_idx, seq_len, context, *, all_cond=False):
+        if all_cond:
+            tokens = context["tokens"].reshape(-1, self.hidden_size)
+        else:
+            tokens = context["tokens"].index_select(0, cond_image_idx).reshape(-1, self.hidden_size)
         return self.corrector(tokens, cos_sim.detach())
 
 

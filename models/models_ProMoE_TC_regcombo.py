@@ -665,8 +665,16 @@ class DiT(nn.Module):
         t = self.t_embedder(timestep)                   # (N, D)
         y, labels = self.y_embedder(y, self.training)    # (N, D)
         c = t + y                                # (N, D)
-        for block in self.blocks:
-            x = block(x, c, labels)                     # (N, T, D)
+        moe_blocks = [block.mlp for block in self.blocks if block.use_moe]
+        prev_zero_sync = [getattr(m, "_zero_sync_contrastive", False) for m in moe_blocks]
+        try:
+            for m in moe_blocks:
+                m._zero_sync_contrastive = True
+            for block in self.blocks:
+                x = block(x, c, labels)                     # (N, T, D)
+        finally:
+            for m, prev in zip(moe_blocks, prev_zero_sync):
+                m._zero_sync_contrastive = prev
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
         return x

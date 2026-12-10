@@ -44,7 +44,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import PatchEmbed
 
-from .models_ProMoE_TC import AddAuxiliaryLoss
+from .models_ProMoE_TC import AddAuxiliaryLoss, build_label_partition
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
@@ -163,6 +163,7 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         # Analysis only: keep the float32 cosines of both passes.
         self.keep_cosines = False
         self._phase = None
+        self._record_diagnostics = True
         self._sample_sigma = None
         self._teacher = None
         self._router_output = None
@@ -182,11 +183,14 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self.align_block_reduction = align_block_reduction
         self.align_block_count = align_block_count
 
-    def set_phase(self, phase, sample_sigma=None):
+    def set_phase(self, phase, sample_sigma=None, record_diagnostics=True):
         """Enter ``teacher``/``student``, or return to the conference block (``None``)."""
         if phase not in (None, "teacher", "student"):
             raise ValueError(f"unknown clean_route phase {phase!r}")
+        if not isinstance(record_diagnostics, bool):
+            raise ValueError("record_diagnostics must be a boolean")
         self._phase = phase
+        self._record_diagnostics = record_diagnostics
         self._sample_sigma = sample_sigma
         self._router_output = None
         if phase != "student":
@@ -239,24 +243,36 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self._router_output = None
 
         batch_size, seq_len, _ = hidden_states.shape
-        routed = self._prototype_routed_tokens(labels, batch_size, seq_len)
-        tokens = hidden_states.reshape(-1, self.hidden_size)[routed]
-        indices = expert_indices.reshape(-1, self.top_k)[routed]
-        weights = router_weights.reshape(-1, self.top_k)[routed]
+        if self.use_uncond_expert:
+            partition = self._get_label_partition(labels, batch_size, uncond_label=UNCOND_LABEL)
+            if partition.all_cond:
+                tokens = hidden_states.reshape(-1, self.hidden_size)
+                indices = expert_indices.reshape(-1, self.top_k)
+                weights = router_weights.reshape(-1, self.top_k)
+                routed_ref = None
+            elif partition.has_cond:
+                cond_idx = partition.cond_image_idx
+                tokens = hidden_states.index_select(0, cond_idx).reshape(-1, self.hidden_size)
+                indices = expert_indices.index_select(0, cond_idx).reshape(-1, self.top_k)
+                weights = router_weights.index_select(0, cond_idx).reshape(-1, self.top_k)
+                routed_ref = cond_idx
+            else:
+                tokens = hidden_states.reshape(-1, self.hidden_size)[:0]
+                indices = expert_indices.reshape(-1, self.top_k)[:0]
+                weights = router_weights.reshape(-1, self.top_k)[:0]
+                routed_ref = partition.cond_image_idx
+        else:
+            tokens = hidden_states.reshape(-1, self.hidden_size)
+            indices = expert_indices.reshape(-1, self.top_k)
+            weights = router_weights.reshape(-1, self.top_k)
+            routed_ref = None
         cosines = self._alignment_cosines(tokens)
 
         if self._phase == "teacher":
             self._record_teacher(tokens, indices, cosines, seq_len)
             return final_output, None
-        loss = self._student_losses(conference_loss, indices, weights, cosines, routed, seq_len)
+        loss = self._student_losses(conference_loss, indices, weights, cosines, routed_ref, seq_len)
         return final_output, loss
-
-    def _prototype_routed_tokens(self, labels, batch_size, seq_len):
-        """Flat mask of the tokens the prototypes route (the conference cond mask)."""
-        flat_labels = labels.view(batch_size, 1).expand(-1, seq_len).reshape(-1)
-        if self.use_uncond_expert:
-            return flat_labels != UNCOND_LABEL
-        return torch.ones_like(flat_labels, dtype=torch.bool)
 
     def _alignment_cosines(self, tokens):
         """Token-prototype cosines in float32, outside autocast."""
@@ -273,23 +289,36 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         return (counts.sum(dim=1).max(dim=1).values.float() / seq_len).mean()
 
     def _load(self, top1):
-        return torch.bincount(top1, minlength=self.num_routed_experts).float()
+        counts = torch.zeros(self.num_routed_experts, device=top1.device, dtype=torch.float32)
+        if top1.numel() > 0:
+            counts.scatter_add_(
+                0,
+                top1.long(),
+                torch.ones(top1.numel(), device=top1.device, dtype=torch.float32),
+            )
+        return counts
 
     def _record_teacher(self, tokens, indices, cosines, seq_len):
         log_q = F.log_softmax(cosines / self.align_temperature, dim=1)
+        need_indices = self._record_diagnostics or self.contrastive_source == "teacher"
         self._teacher = {
             "log_q": log_q,
-            "indices": indices,
+            "indices": indices if need_indices else None,
             # Only contrastive_source "teacher" needs the tokens themselves.
             "tokens": tokens if self.contrastive_source == "teacher" else None,
             "cosines": cosines if self.keep_cosines else None,
         }
-        top1 = indices[:, 0]
-        self.last_teacher_entropy = (
-            -(log_q.exp() * log_q).sum(dim=1).mean() if top1.numel() > 0 else torch.zeros((), device=top1.device)
-        )
-        self.last_teacher_load = self._load(top1)
-        self.last_teacher_image_dominance = self._image_dominance(top1, seq_len)
+        if self._record_diagnostics:
+            top1 = indices[:, 0]
+            self.last_teacher_entropy = (
+                -(log_q.exp() * log_q).sum(dim=1).mean() if top1.numel() > 0 else torch.zeros((), device=top1.device)
+            )
+            self.last_teacher_load = self._load(top1)
+            self.last_teacher_image_dominance = self._image_dominance(top1, seq_len)
+        else:
+            self.last_teacher_entropy = None
+            self.last_teacher_load = None
+            self.last_teacher_image_dominance = None
 
     def _student_losses(self, conference_loss, indices, weights, cosines, routed, seq_len):
         teacher = self._teacher
@@ -300,11 +329,15 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         align_weight = self.align_lam * self.align_scale
         if self.align_block_reduction == "mean":
             align_weight = align_weight / self.align_block_count
-        self.last_align_weight = zero.new_tensor(align_weight)
+        if self._record_diagnostics:
+            self.last_align_weight = zero.new_tensor(align_weight)
 
         if num_tokens == 0:
             # No prototype-routed token (every image dropped): nothing to align.
-            self._record_empty_student(zero, conference_loss)
+            if self._record_diagnostics:
+                self._record_empty_student(zero, conference_loss)
+            else:
+                self.reset_clean_route_stats()
             return conference_loss
         if teacher is None:
             raise RuntimeError("clean_route student pass ran without a teacher pass")
@@ -338,33 +371,41 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         if align_weight > 0:
             loss = align_loss if loss is None else loss + align_loss
 
-        with torch.no_grad():
-            top1 = indices[:, 0]
-            teacher_top1 = teacher["indices"][:, 0]
-            agreement = (top1 == teacher_top1).float()
-            self.last_kl = kl.detach()
-            self.last_align_loss = align_loss.detach()
-            self.last_contrastive_loss = (
-                contrastive_loss.detach().float().reshape(()) if torch.is_tensor(contrastive_loss) else zero
-            )
-            self.last_agreement = agreement.mean()
-            self.last_student_entropy = -(log_p.exp() * log_p).sum(dim=1).mean()
-            self.last_gate_mean = weights[:, 0].float().mean()
-            self.last_gate_sum = weights[:, 0].float().sum()
-            self.last_gate_count = zero.new_tensor(float(weights.shape[0]))
-            self.last_student_load = self._load(top1)
-            self.last_student_image_dominance = self._image_dominance(top1, seq_len)
-            token_sigma = self._token_sigma(routed, seq_len, device)
-            bins = (token_sigma * NUM_SIGMA_BINS).long().clamp_(0, NUM_SIGMA_BINS - 1)
-            sigma_bins = torch.zeros(3, NUM_SIGMA_BINS, device=device)
-            sigma_bins[0].index_add_(0, bins, kl_per_token.detach())
-            sigma_bins[1].index_add_(0, bins, agreement)
-            sigma_bins[2].index_add_(0, bins, torch.ones_like(agreement))
-            self.last_sigma_bins = sigma_bins
+        if self._record_diagnostics:
+            with torch.no_grad():
+                top1 = indices[:, 0]
+                teacher_top1 = teacher["indices"][:, 0]
+                agreement = (top1 == teacher_top1).float()
+                self.last_kl = kl.detach()
+                self.last_align_loss = align_loss.detach()
+                self.last_contrastive_loss = (
+                    contrastive_loss.detach().float().reshape(()) if torch.is_tensor(contrastive_loss) else zero
+                )
+                self.last_agreement = agreement.mean()
+                self.last_student_entropy = -(log_p.exp() * log_p).sum(dim=1).mean()
+                self.last_gate_mean = weights[:, 0].float().mean()
+                self.last_gate_sum = weights[:, 0].float().sum()
+                self.last_gate_count = zero.new_tensor(float(weights.shape[0]))
+                self.last_student_load = self._load(top1)
+                self.last_student_image_dominance = self._image_dominance(top1, seq_len)
+                token_sigma = self._token_sigma(routed, seq_len, device)
+                bins = (token_sigma * NUM_SIGMA_BINS).long().clamp_(0, NUM_SIGMA_BINS - 1)
+                sigma_bins = torch.zeros(3, NUM_SIGMA_BINS, device=device)
+                sigma_bins[0].index_add_(0, bins, kl_per_token.detach())
+                sigma_bins[1].index_add_(0, bins, agreement)
+                sigma_bins[2].index_add_(0, bins, torch.ones_like(agreement))
+                self.last_sigma_bins = sigma_bins
+                if self.keep_cosines:
+                    self.last_student_cosines = cosines.detach()
+                    self.last_teacher_cosines = teacher["cosines"]
+                    self.last_token_sigma = token_sigma
+        else:
+            self.reset_clean_route_stats()
             if self.keep_cosines:
-                self.last_student_cosines = cosines.detach()
-                self.last_teacher_cosines = teacher["cosines"]
-                self.last_token_sigma = token_sigma
+                with torch.no_grad():
+                    self.last_student_cosines = cosines.detach()
+                    self.last_teacher_cosines = teacher["cosines"]
+                    self.last_token_sigma = self._token_sigma(routed, seq_len, device)
         return loss
 
     def _alignment_kl(self, log_p, teacher):
@@ -375,7 +416,12 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
     def _token_sigma(self, routed, seq_len, device):
         if self._sample_sigma is None:
             raise RuntimeError("clean_route student pass needs the per-sample sigma")
-        return self._sample_sigma.to(device=device, dtype=torch.float32).repeat_interleave(seq_len)[routed]
+        sample_sigma = self._sample_sigma.to(device=device, dtype=torch.float32)
+        if routed is None:
+            return sample_sigma.repeat_interleave(seq_len)
+        if routed.dtype == torch.bool:
+            return sample_sigma.repeat_interleave(seq_len)[routed]
+        return sample_sigma.index_select(0, routed).repeat_interleave(seq_len)
 
     def _record_empty_student(self, zero, conference_loss):
         self.last_kl = zero
@@ -561,9 +607,9 @@ class DiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def _set_phase(self, phase, sample_sigma=None):
+    def _set_phase(self, phase, sample_sigma=None, record_diagnostics=True):
         for block in self.moe_blocks():
-            block.set_phase(phase, sample_sigma=sample_sigma)
+            block.set_phase(phase, sample_sigma=sample_sigma, record_diagnostics=record_diagnostics)
 
     def _run(self, x, timestep, y, labels, final_layer=True):
         """The conference forward after the label embedding."""
@@ -573,8 +619,32 @@ class DiT(nn.Module):
         x = self.x_embedder(x) + self.pos_embed  # (N, T, D), where T = H * W / patch_size ** 2
         t = self.t_embedder(timestep)                   # (N, D)
         c = t + y                                # (N, D)
-        for block in self.blocks:
-            x = block(x, c, labels)                     # (N, T, D)
+        blocks = self.moe_blocks()
+        partition = (
+            build_label_partition(labels, uncond_label=UNCOND_LABEL, expected_batch_size=x.shape[0])
+            if blocks
+            else None
+        )
+        skip_contrastive = (
+            not torch.is_grad_enabled()
+            and all(getattr(block, "_phase", None) is None for block in blocks)
+        )
+        prev_state = [
+            (block._label_partition, block._skip_contrastive_loss, block._zero_sync_contrastive)
+            for block in blocks
+        ]
+        try:
+            for block in blocks:
+                block.set_label_partition(partition)
+                block._skip_contrastive_loss = skip_contrastive
+                block._zero_sync_contrastive = True
+            for block in self.blocks:
+                x = block(x, c, labels)                     # (N, T, D)
+        finally:
+            for block, (prev_partition, prev_skip, prev_zero_sync) in zip(blocks, prev_state):
+                block.set_label_partition(prev_partition)
+                block._skip_contrastive_loss = prev_skip
+                block._zero_sync_contrastive = prev_zero_sync
         if not final_layer:
             return None
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
@@ -582,7 +652,7 @@ class DiT(nn.Module):
         return x
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
-                clean_route_sigma=None, training_step=None, **kwargs):
+                clean_route_sigma=None, training_step=None, record_diagnostics=True, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -592,7 +662,10 @@ class DiT(nn.Module):
             sample that built ``x``; clean_route_sigma: (N, ...) its noise level.
             Required in training, ignored in eval mode.
         training_step: absolute optimizer step, required when a KL schedule is enabled.
+        record_diagnostics: when False during training, skip detached logging stats.
         """
+        if not isinstance(record_diagnostics, bool):
+            raise ValueError("record_diagnostics must be a boolean")
         if not self.training:
             y, labels = self.y_embedder(context, False)
             return self._run(x, timestep, y, labels)
@@ -624,7 +697,7 @@ class DiT(nn.Module):
                 )
                 teacher_t = timestep[routed_images] * ratio
                 with torch.no_grad():
-                    self._set_phase("teacher")
+                    self._set_phase("teacher", record_diagnostics=record_diagnostics)
                     self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
                 # Autocast caches the low-precision copy of a weight the first time
                 # the weight is cast in a region, without checking grad mode.  The
@@ -633,7 +706,7 @@ class DiT(nn.Module):
                 # gradient (and DDP with unfinished reductions).  Drop them, so the
                 # student casts afresh, exactly like the conference forward.
                 torch.clear_autocast_cache()
-            self._set_phase("student", sample_sigma=sigma)
+            self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
             return self._run(x, timestep, y, labels)
         finally:
             self._set_phase(None)

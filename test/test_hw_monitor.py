@@ -514,6 +514,156 @@ class MonitorMetricsAndFormattingTests(unittest.TestCase):
             self.assertIsNone(handle2)
             self.assertEqual(fake_lib2.index_calls, [])
 
+    def test_cached_moe_gemm_status_formatting_and_zero_probe(self):
+        from models import moe_grouped_gemm as mg
+
+        clean_env = {}
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            for k in (
+                mg.ENV_MOE_GROUPED_GEMM,
+                mg.ENV_MOE_GROUPED_GEMM_BACKEND,
+                mg.ENV_MOE_GROUPED_GEMM_ALLOW_SM80,
+            ):
+                os.environ.pop(k, None)
+
+            mg.clear_capability_cache()
+            try:
+                with (
+                    mock.patch.object(
+                        mg,
+                        "probe_grouped_mm_support",
+                        side_effect=AssertionError("must not probe"),
+                    ),
+                    mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+                    mock.patch.object(
+                        torch.cuda,
+                        "current_device",
+                        side_effect=AssertionError("must not lazy-init CUDA"),
+                    ),
+                ):
+                    with mg.moe_grouped_gemm_override(False):
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "off")
+                    with mg.moe_grouped_gemm_override(True):
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(None), "cpu")
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cpu")), "cpu")
+                        # Unindexed CUDA device never triggers torch.cuda.current_device() before CUDA init.
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda")), "none")
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "none")
+
+                        # Populating startup probe cache alone (without any MoE dispatch, e.g., dense DiT)
+                        # must STILL report "none" rather than falsely claiming "triton".
+                        key = (0, mg.resolve_moe_grouped_gemm_backend(), False)
+                        with mg._CAPABILITY_LOCK:
+                            mg._CAPABILITY_CACHE[key] = mg.GroupedMmCapability(
+                                supported=True, backend="triton", reason="mock"
+                            )
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "none")
+
+                    # Actual runtime MoE dispatch records the real executed backend.
+                    fake_cuda_bf16 = SimpleNamespace(
+                        is_cuda=True,
+                        device=torch.device("cuda", 0),
+                        dtype=torch.bfloat16,
+                        numel=lambda: 16,
+                    )
+                    fake_cuda_fp32 = SimpleNamespace(
+                        is_cuda=True,
+                        device=torch.device("cuda", 0),
+                        dtype=torch.float32,
+                        numel=lambda: 16,
+                    )
+                    triton_cap = mg.GroupedMmCapability(
+                        supported=True, op=lambda *a, **kw: None, backend="triton", reason="mock"
+                    )
+                    cutlass_cap = mg.GroupedMmCapability(
+                        supported=True, op=lambda *a, **kw: None, backend="cutlass", reason="mock"
+                    )
+                    failed_cap = mg.GroupedMmCapability(supported=False, reason="probe failed")
+
+                    with (
+                        mock.patch.object(mg, "experts_are_homogeneous_moe_mlp", return_value=True),
+                        mock.patch.object(mg, "probe_grouped_mm_support", return_value=triton_cap),
+                    ):
+                        ok, cap = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_bf16)
+                        self.assertTrue(ok)
+                        self.assertIs(cap, triton_cap)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "triton")
+                    # Once CUDA is initialized, unindexed torch.device("cuda") resolves via current_device().
+                    with (
+                        mock.patch.object(torch.cuda, "is_initialized", return_value=True),
+                        mock.patch.object(torch.cuda, "current_device", return_value=0),
+                    ):
+                        self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda")), "triton")
+
+                    # Calibration override(False) must NOT clobber the recorded live dispatch backend.
+                    with mg.moe_grouped_gemm_override(False):
+                        ok_ov, _ = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_bf16)
+                        self.assertFalse(ok_ov)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "triton")
+
+                    # Monitor reports cached CUDA runtime backend in collect_window_metrics; CPU omits it.
+                    mon_cpu = hm.TrainingHardwareMonitor(
+                        device=torch.device("cpu"),
+                        rank=0,
+                        world_size=1,
+                        global_batch_size=256,
+                        enabled=True,
+                        nvml_reader=_FakeNvmlReader([(80.0, 40.0)]),
+                    )
+                    self.assertNotIn("moe_gemm", mon_cpu.collect_window_metrics())
+
+                    mon = hm.TrainingHardwareMonitor(
+                        device=torch.device("cuda", 0),
+                        rank=0,
+                        world_size=1,
+                        global_batch_size=256,
+                        enabled=True,
+                        nvml_reader=_FakeNvmlReader([(95.0, 50.0)]),
+                    )
+                    metrics = mon.collect_window_metrics()
+                    self.assertEqual(metrics["moe_gemm"], "triton")
+                    self.assertIn("gemm: triton", hm.format_hw_metrics(metrics))
+
+                    scalars = []
+
+                    class _FakeWriter:
+                        def add_scalar(self, tag, val, step):
+                            scalars.append((tag, val, step))
+
+                    hm.write_hw_metrics_to_tensorboard(_FakeWriter(), metrics, 50)
+                    self.assertGreater(len(scalars), 0)
+                    self.assertTrue(all(isinstance(v, float) for _, v, _ in scalars))
+
+                    # Verify cutlass, fallback (heterogeneous & failed probe), and fp32 transitions.
+                    with (
+                        mock.patch.object(mg, "experts_are_homogeneous_moe_mlp", return_value=True),
+                        mock.patch.object(mg, "probe_grouped_mm_support", return_value=cutlass_cap),
+                    ):
+                        ok_c, _ = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_bf16)
+                        self.assertTrue(ok_c)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "cutlass")
+
+                    with (
+                        mock.patch.object(mg, "experts_are_homogeneous_moe_mlp", return_value=False),
+                    ):
+                        ok_h, _ = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_bf16)
+                        self.assertFalse(ok_h)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "fallback")
+
+                    with (
+                        mock.patch.object(mg, "experts_are_homogeneous_moe_mlp", return_value=True),
+                        mock.patch.object(mg, "probe_grouped_mm_support", return_value=failed_cap),
+                    ):
+                        ok_f, _ = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_bf16)
+                        self.assertFalse(ok_f)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "fallback")
+
+                    ok_fp32, _ = mg.can_use_grouped_gemm(torch.nn.ModuleList(), fake_cuda_fp32)
+                    self.assertFalse(ok_fp32)
+                    self.assertEqual(mg.get_cached_grouped_gemm_status(torch.device("cuda", 0)), "fp32")
+            finally:
+                mg.clear_capability_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

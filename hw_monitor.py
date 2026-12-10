@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from models.moe_grouped_gemm import moe_grouped_gemm_override
+from models.moe_grouped_gemm import get_cached_grouped_gemm_status, moe_grouped_gemm_override
 
 ENV_HW_MONITOR_ENABLED = "PROMOE_HW_MONITOR"
 ENV_GPU_PEAK_TFLOPS = "PROMOE_GPU_PEAK_TFLOPS"
@@ -412,7 +412,7 @@ def calibrate_step_flops_per_gpu(
     return None
 
 
-def format_hw_metrics(hw_metrics: dict[str, float]) -> str:
+def format_hw_metrics(hw_metrics: dict[str, float | str]) -> str:
     """Render compact hardware metrics for ``training.log`` (visible on web dashboard)."""
     parts = []
     if "mfu_pct" in hw_metrics:
@@ -431,10 +431,12 @@ def format_hw_metrics(hw_metrics: dict[str, float]) -> str:
         parts.append(f"imgs/s: {hw_metrics['imgs_per_sec']:.1f}")
     if "ram_cache_fill_pct" in hw_metrics:
         parts.append(f"ram_cache: {hw_metrics['ram_cache_fill_pct']:.1f}%")
+    if "moe_gemm" in hw_metrics:
+        parts.append(f"gemm: {hw_metrics['moe_gemm']}")
     return " ".join(parts)
 
 
-def write_hw_metrics_to_tensorboard(writer, hw_metrics: dict[str, float], step: int) -> None:
+def write_hw_metrics_to_tensorboard(writer, hw_metrics: dict[str, float | str], step: int) -> None:
     if writer is None or not hw_metrics:
         return
     key_map = (
@@ -548,7 +550,7 @@ class TrainingHardwareMonitor:
         if step % sample_stride == 0 or step % log_interval == 0:
             self._sample_nvml()
 
-    def collect_window_metrics(self, ram_cache=None) -> dict[str, float]:
+    def collect_window_metrics(self, ram_cache=None) -> dict[str, float | str]:
         """Collect window-averaged metrics at a ``log_interval`` boundary.
 
         Must be called on all ranks at the same ``log_interval`` step when
@@ -583,7 +585,7 @@ class TrainingHardwareMonitor:
         else:
             total_gpu, total_mem, total_valid = local_gpu, local_mem, local_valid
 
-        metrics: dict[str, float] = {}
+        metrics: dict[str, float | str] = {}
         if total_valid > 0.0:
             metrics["gpu_util_pct"] = total_gpu / total_valid
             metrics["gpu_mem_util_pct"] = total_mem / total_valid
@@ -624,6 +626,9 @@ class TrainingHardwareMonitor:
                         metrics["ram_cache_fill_pct"] = 100.0 * float(cached) / float(ram_cache.num_samples)
                 except OSError:
                     pass
+
+        if self.device.type == "cuda":
+            metrics["moe_gemm"] = get_cached_grouped_gemm_status(self.device)
 
         return metrics
 

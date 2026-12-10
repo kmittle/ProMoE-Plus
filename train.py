@@ -43,7 +43,6 @@ from tensorboard.summary.writer.event_file_writer import EventFileWriter, _Async
 from tensorboard.summary.writer.record_writer import RecordWriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from torch.nn.parallel import DistributedDataParallel
-from collections import OrderedDict
 from utils import deep_update, find_free_port, load_vae
 from torch.nn.utils import clip_grad_norm_
 from research_on_expert_learning_signal_balance.git_provenance import (
@@ -345,6 +344,7 @@ STRICT_PROVENANCE_SOURCE_PATHS = {
         "config.py",
         "utils.py",
         "train.py",
+        "models/models_ProMoE_TC.py",
         "models/models_ProMoE_TC_expert_contra.py",
         "models/modules.py",
         SIGNAL_BALANCE_PROVENANCE_PATH,
@@ -354,6 +354,7 @@ STRICT_PROVENANCE_SOURCE_PATHS = {
         "config.py",
         "utils.py",
         "train.py",
+        "models/models_ProMoE_TC.py",
         "models/models_ProMoE_TC_capacity_combo.py",
         "models/models_ProMoE_TC_expert_contra.py",
         "models/modules.py",
@@ -918,16 +919,44 @@ class SeededImageFolder(ImageFolder):
 
 @torch.no_grad()
 def update_ema(ema_model, model, decay=0.9999):
-    ema_params = OrderedDict(ema_model.named_parameters())
-    model_params = OrderedDict(model.named_parameters())
+    ema_params = dict(ema_model.named_parameters())
+    alpha = 1.0 - decay
+    grouped = {}
+    fallback = []
+    for name, param in model.named_parameters():
+        ema_param = ema_params[name]
+        model_data = param.data
+        if (
+            ema_param.device == model_data.device
+            and ema_param.dtype == model_data.dtype
+            and ema_param.layout == torch.strided
+            and model_data.layout == torch.strided
+            and ema_param.is_floating_point()
+        ):
+            key = (ema_param.device, ema_param.dtype)
+            bucket = grouped.get(key)
+            if bucket is None:
+                grouped[key] = ([ema_param], [model_data])
+            else:
+                bucket[0].append(ema_param)
+                bucket[1].append(model_data)
+        else:
+            fallback.append((ema_param, model_data))
 
-    for name, param in model_params.items():
-        ema_params[name].mul_(decay).add_(param.data, alpha=1 - decay)
+    for ema_list, model_list in grouped.values():
+        torch._foreach_mul_(ema_list, decay)
+        torch._foreach_add_(ema_list, model_list, alpha=alpha)
+    for ema_param, model_data in fallback:
+        ema_param.mul_(decay).add_(model_data, alpha=alpha)
 
-    ema_buffers = OrderedDict(ema_model.named_buffers())
-    model_buffers = OrderedDict(model.named_buffers())
-    for name, buffer in model_buffers.items():
+    ema_buffers = dict(ema_model.named_buffers())
+    for name, buffer in model.named_buffers():
         ema_buffers[name].copy_(buffer)
+
+
+def _compute_flow_mse_loss(model_pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Vectorized Rectified Flow MSE loss equivalent to the mean of per-sample MSEs."""
+    return ((model_pred - target) ** 2).mean()
 
 
 class Tee:
@@ -3576,10 +3605,13 @@ def worker(gpu, cfg):
 
     accum_steps = 0
     accum_loss_dict = None
+    log_interval = max(1, int(cfg.log_interval))
+    log_step = False
     hw_monitor.reset_window()
     while step < cfg.num_steps:
         if accum_steps == 0:
-            step_timer.begin_step(active=(step % max(1, int(cfg.log_interval)) == 0))
+            log_step = (step % log_interval == 0)
+            step_timer.begin_step(active=log_step)
         # read batch
         t_data_start = time.perf_counter()
         try:
@@ -3679,35 +3711,39 @@ def worker(gpu, cfg):
                 global_seed, step, accum_steps, cfg.rank, z.device
             )
 
+        if cfg.model_name in CLEAN_ROUTE_MODELS or cfg.model_name in CORR_ROUTER_MODELS:
+            arg_c['record_diagnostics'] = log_step
+
         with step_timer.instrument_model(model.module):
             with amp.autocast(dtype=cfg.param_dtype, enabled=use_amp):
                 model_output = model(noised_z_in, t, **arg_c)
         
         loss_dict = {}
         loss_dict["loss"] = 0
-        for stat_name, stat_value in _collect_dino_route_stats(model).items():
-            loss_dict[stat_name] = stat_value
-        if cfg.model_name in CAPACITY_COMBO_MODELS:
-            for stat_name, stat_value in _collect_capacity_combo_stats(model).items():
+        if log_step:
+            for stat_name, stat_value in _collect_dino_route_stats(model).items():
                 loss_dict[stat_name] = stat_value
-        if cfg.model_name in ECMIX_MODELS:
-            for stat_name, stat_value in _collect_ecmix_stats(model).items():
-                loss_dict[stat_name] = stat_value
-        if cfg.model_name in EXPERT_COS_MODELS:
-            for stat_name, stat_value in _collect_expert_cos_stats(model).items():
-                loss_dict[stat_name] = stat_value
-        if cfg.model_name in DUALREG_MODELS:
-            for stat_name, stat_value in _collect_dualreg_stats(model).items():
-                loss_dict[stat_name] = stat_value
-        if cfg.model_name in REGCOMBO_MODELS:
-            for stat_name, stat_value in _collect_regcombo_stats(model).items():
-                loss_dict[stat_name] = stat_value
-        if cfg.model_name in CLEAN_ROUTE_MODELS:
-            for stat_name, stat_value in _collect_clean_route_stats(model).items():
-                loss_dict[stat_name] = stat_value
-        if cfg.model_name in CORR_ROUTER_MODELS:
-            for stat_name, stat_value in _collect_corr_router_stats(model).items():
-                loss_dict[stat_name] = stat_value
+            if cfg.model_name in CAPACITY_COMBO_MODELS:
+                for stat_name, stat_value in _collect_capacity_combo_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in ECMIX_MODELS:
+                for stat_name, stat_value in _collect_ecmix_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in EXPERT_COS_MODELS:
+                for stat_name, stat_value in _collect_expert_cos_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in DUALREG_MODELS:
+                for stat_name, stat_value in _collect_dualreg_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in REGCOMBO_MODELS:
+                for stat_name, stat_value in _collect_regcombo_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in CLEAN_ROUTE_MODELS:
+                for stat_name, stat_value in _collect_clean_route_stats(model).items():
+                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in CORR_ROUTER_MODELS:
+                for stat_name, stat_value in _collect_corr_router_stats(model).items():
+                    loss_dict[stat_name] = stat_value
         if cfg.model_name in DENOISING_REGRET_MODELS:
             if not isinstance(model_output, tuple) or len(model_output) != 2:
                 raise ValueError(
@@ -3729,10 +3765,11 @@ def worker(gpu, cfg):
             loss_dict["denoising_regret_loss_weighted"] = \
                 denoising_regret_loss_weighted
             loss_dict["loss"] += denoising_regret_loss_weighted
-            for stat_name, stat_value in getattr(
-                model.module, 'denoising_regret_stats', {}
-            ).items():
-                loss_dict[f"denoising_regret_{stat_name}"] = stat_value
+            if log_step:
+                for stat_name, stat_value in getattr(
+                    model.module, 'denoising_regret_stats', {}
+                ).items():
+                    loss_dict[f"denoising_regret_{stat_name}"] = stat_value
         elif isinstance(model_output, tuple):
             loss_dict["cp_loss"] = 0
             ########## DiffMoE loss
@@ -3758,16 +3795,15 @@ def worker(gpu, cfg):
         else:
             model_pred = model_output
 
-        mse_loss = (model_pred - target) ** 2
-        mse_loss = torch.stack([u.mean() for u in mse_loss])
-        mse_loss = sum(mse_loss) / len(mse_loss)
+        mse_loss = _compute_flow_mse_loss(model_pred, target)
 
         loss_dict["mse_loss"] = mse_loss
         loss_dict["loss"] += mse_loss
 
         loss = loss_dict["loss"].mean()
-        loss_dict["total_loss"] = loss
-        accum_loss_dict = accumulate_loss_dict(accum_loss_dict, loss_dict)
+        if log_step:
+            loss_dict["total_loss"] = loss
+            accum_loss_dict = accumulate_loss_dict(accum_loss_dict, loss_dict)
         accum_steps += 1
 
         with step_timer.measure_backward():
@@ -3776,38 +3812,40 @@ def worker(gpu, cfg):
             step_timer.end_microbatch_compute()
             continue
 
-        logged_loss_dict = average_loss_dict(accum_loss_dict, accum_steps)
-        _reduce_dino_route_stats(logged_loss_dict)
-        if cfg.model_name in CAPACITY_COMBO_MODELS:
-            _reduce_capacity_combo_stats(logged_loss_dict)
-        if cfg.model_name in ECMIX_MODELS:
-            _reduce_ecmix_stats(logged_loss_dict)
-        if cfg.model_name in EXPERT_COS_MODELS:
-            _reduce_expert_cos_stats(logged_loss_dict)
-        if cfg.model_name in DUALREG_MODELS:
-            _reduce_dualreg_stats(logged_loss_dict)
-        if cfg.model_name in REGCOMBO_MODELS:
-            _reduce_regcombo_stats(logged_loss_dict)
-        if cfg.model_name in CLEAN_ROUTE_MODELS:
-            _reduce_clean_route_stats(logged_loss_dict)
-        if cfg.model_name in CLEAN_ROUTE_MODELS:
-            # Auxiliary losses are attached to the autograd graph by
-            # AddAuxiliaryLoss.  This detached display value makes their
-            # contribution visible without changing the tensor passed below.
-            logged_loss_dict["clean_route_total_loss"] = (
-                logged_loss_dict["mse_loss"]
-                + logged_loss_dict["clean_route_align_loss"]
-                + logged_loss_dict["clean_route_contrastive_loss"]
-            ).detach()
+        logged_loss_dict = None
+        if log_step:
+            logged_loss_dict = average_loss_dict(accum_loss_dict, accum_steps)
+            _reduce_dino_route_stats(logged_loss_dict)
+            if cfg.model_name in CAPACITY_COMBO_MODELS:
+                _reduce_capacity_combo_stats(logged_loss_dict)
+            if cfg.model_name in ECMIX_MODELS:
+                _reduce_ecmix_stats(logged_loss_dict)
+            if cfg.model_name in EXPERT_COS_MODELS:
+                _reduce_expert_cos_stats(logged_loss_dict)
+            if cfg.model_name in DUALREG_MODELS:
+                _reduce_dualreg_stats(logged_loss_dict)
+            if cfg.model_name in REGCOMBO_MODELS:
+                _reduce_regcombo_stats(logged_loss_dict)
+            if cfg.model_name in CLEAN_ROUTE_MODELS:
+                _reduce_clean_route_stats(logged_loss_dict)
+                # Auxiliary losses are attached to the autograd graph by
+                # AddAuxiliaryLoss.  This detached display value makes their
+                # contribution visible without changing the tensor passed below.
+                logged_loss_dict["clean_route_total_loss"] = (
+                    logged_loss_dict["mse_loss"]
+                    + logged_loss_dict["clean_route_align_loss"]
+                    + logged_loss_dict["clean_route_contrastive_loss"]
+                ).detach()
 
         with step_timer.measure_optimizer():
             scaler.unscale_(optimizer)
             grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-            logged_loss_dict["grad_norm_preclip"] = (
-                grad_norm.detach().float()
-                if torch.is_tensor(grad_norm)
-                else torch.tensor(float(grad_norm), dtype=torch.float32)
-            )
+            if log_step:
+                logged_loss_dict["grad_norm_preclip"] = (
+                    grad_norm.detach().float()
+                    if torch.is_tensor(grad_norm)
+                    else torch.tensor(float(grad_norm), dtype=torch.float32)
+                )
             scaler.step(optimizer)
             scaler.update()
             # Update noise expert as EMA of shared expert (if model supports it)
@@ -3819,22 +3857,20 @@ def worker(gpu, cfg):
         step_timing_metrics = step_timer.finish_step(grad_mix=accum_steps)
         # Record step completion and log AFTER optimizer step + EMA update so
         # step-0 AdamW state allocation and EMA warmup never leak into window 1 MFU.
-        hw_monitor.record_step_complete(step, log_interval=cfg.log_interval)
-        hw_metrics = None
-        if step % cfg.log_interval == 0:
+        hw_monitor.record_step_complete(step, log_interval=log_interval)
+        if log_step:
             hw_metrics = hw_monitor.collect_window_metrics(
                 ram_cache=getattr(img_dataset, "ram_cache", None) if cfg.use_pre_latents else None
             )
             logging.info(format_loss_log(epoch, step, logged_loss_dict, hw_metrics=hw_metrics))
             if cfg.rank == 0 and step_timing_metrics:
                 logging.info(format_step_timing_log(step, step_timing_metrics))
-        if cfg.rank == 0:
-            if cfg.model_name in REGCOMBO_MODELS and step % cfg.log_interval == 0:
-                # The norm before clipping: an expert term that dominates the
-                # update shows here before it shows in the loss.
-                writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
-            write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)
-            if step % cfg.log_interval == 0:
+            if cfg.rank == 0:
+                if cfg.model_name in REGCOMBO_MODELS:
+                    # The norm before clipping: an expert term that dominates the
+                    # update shows here before it shows in the loss.
+                    writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
+                write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)
                 if hw_metrics:
                     write_hw_metrics_to_tensorboard(writer, hw_metrics, step)
                 if step_timing_metrics:

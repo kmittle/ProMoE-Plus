@@ -46,6 +46,8 @@ _CONFIGURED_OVERRIDE_ENV: bool = False
 _OVERRIDE_LOCAL = threading.local()
 _CAPABILITY_LOCK = threading.Lock()
 _CAPABILITY_CACHE: dict[tuple[int, str, bool], "GroupedMmCapability"] = {}
+_RUNTIME_DISPATCH_LOCK = threading.Lock()
+_RUNTIME_DISPATCH_STATE: dict[int, str] = {}
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,48 @@ def _get_grouped_mm_op():
 def clear_capability_cache() -> None:
     with _CAPABILITY_LOCK:
         _CAPABILITY_CACHE.clear()
+    with _RUNTIME_DISPATCH_LOCK:
+        _RUNTIME_DISPATCH_STATE.clear()
+
+
+def _record_runtime_dispatch(device: torch.device, status: str) -> None:
+    """Record the latest actual non-override MoE dispatch status for ``device``."""
+    if getattr(_OVERRIDE_LOCAL, "enabled", None) is not None:
+        return
+    if device.type != "cuda":
+        return
+    if device.index is None:
+        if not torch.cuda.is_initialized():
+            return
+        dev_idx = int(torch.cuda.current_device())
+    else:
+        dev_idx = int(device.index)
+    with _RUNTIME_DISPATCH_LOCK:
+        _RUNTIME_DISPATCH_STATE[dev_idx] = status
+
+
+def get_cached_grouped_gemm_status(device: torch.device | None = None) -> str:
+    """Return the actual last-executed MoE GEMM backend on ``device`` (zero sync/probe).
+
+    Reflects real MoE block dispatches recorded by ``can_use_grouped_gemm`` rather
+    than startup probe capability alone, so dense models or non-dispatched paths
+    report ``"none"`` instead of falsely claiming a grouped GEMM backend.
+    """
+    if not is_moe_grouped_gemm_enabled():
+        return "off"
+    if device is None:
+        return "cpu"
+    resolved = device if isinstance(device, torch.device) else torch.device(device)
+    if resolved.type != "cuda":
+        return "cpu"
+    if resolved.index is None:
+        if not torch.cuda.is_initialized():
+            return "none"
+        dev_idx = int(torch.cuda.current_device())
+    else:
+        dev_idx = int(resolved.index)
+    with _RUNTIME_DISPATCH_LOCK:
+        return _RUNTIME_DISPATCH_STATE.get(dev_idx, "none")
 
 
 def _compute_unpadded_group_offs(
@@ -605,17 +649,24 @@ def can_use_grouped_gemm(
     hidden_states: torch.Tensor,
 ) -> tuple[bool, GroupedMmCapability | None]:
     """Return ``(use_grouped, capability)`` for ``SparseMoeBlock.forward``."""
+    is_cuda = hidden_states.is_cuda
     if not is_moe_grouped_gemm_enabled():
+        if is_cuda:
+            _record_runtime_dispatch(hidden_states.device, "off")
         return False, None
-    if not hidden_states.is_cuda or hidden_states.numel() == 0:
+    if not is_cuda or hidden_states.numel() == 0:
         return False, None
     if not _is_bf16_active(hidden_states):
+        _record_runtime_dispatch(hidden_states.device, "fp32")
         return False, None
     if not experts_are_homogeneous_moe_mlp(experts, hidden_states.device):
+        _record_runtime_dispatch(hidden_states.device, "fallback")
         return False, None
     cap = probe_grouped_mm_support(hidden_states.device)
     if not cap.supported or cap.op is None:
+        _record_runtime_dispatch(hidden_states.device, "fallback")
         return False, None
+    _record_runtime_dispatch(hidden_states.device, cap.backend or "enabled")
     return True, cap
 
 

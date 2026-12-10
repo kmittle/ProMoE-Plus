@@ -38,14 +38,23 @@ class SparseMoeBlock(CleanRouteBlock):
         super()._record_teacher(tokens[:half], indices[:half], cosines[:half], seq_len)
         self._teacher["estimated_log_q"] = F.log_softmax(cosines[half:] / self.align_temperature, dim=1)
 
+    def reset_clean_route_stats(self):
+        super().reset_clean_route_stats()
+        self.last_real_kl = None
+        self.last_estimated_kl = None
+
     def _alignment_kl(self, log_p, teacher):
         real_kl = super()._alignment_kl(log_p, teacher)
         estimated_log_q = teacher["estimated_log_q"]
         if estimated_log_q.shape != log_p.shape:
             raise RuntimeError("estimated teacher and student routing rows are not aligned")
         estimated_kl = (estimated_log_q.exp() * (estimated_log_q - log_p)).sum(dim=1)
-        self.last_real_kl = real_kl.detach().mean()
-        self.last_estimated_kl = estimated_kl.detach().mean()
+        if self._record_diagnostics:
+            self.last_real_kl = real_kl.detach().mean()
+            self.last_estimated_kl = estimated_kl.detach().mean()
+        else:
+            self.last_real_kl = None
+            self.last_estimated_kl = None
         return (1.0 - self.estimated_fraction) * real_kl + self.estimated_fraction * estimated_kl
 
     def _record_empty_student(self, zero, conference_loss):
@@ -86,7 +95,10 @@ class DiT(CleanRouteDiT):
         return prediction[:, :self.in_channels].reshape(x.shape)
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
-                clean_route_sigma=None, corr_router_generator=None, training_step=None, **kwargs):
+                clean_route_sigma=None, corr_router_generator=None, training_step=None,
+                record_diagnostics=True, **kwargs):
+        if not isinstance(record_diagnostics, bool):
+            raise ValueError("record_diagnostics must be a boolean")
         if not self.training:
             return super().forward(x, timestep, context)
         if any(v is None for v in (clean_route_z, clean_route_noise, clean_route_sigma, corr_router_generator)):
@@ -106,14 +118,14 @@ class DiT(CleanRouteDiT):
                     y[routed], labels[routed],
                 ).to(x.dtype)
                 with torch.no_grad():
-                    self._set_phase("teacher")
+                    self._set_phase("teacher", record_diagnostics=record_diagnostics)
                     self._run(
                         torch.cat((clean_route_z[routed], estimate)),
                         torch.zeros_like(timestep[routed]).repeat(2),
                         y[routed].repeat(2, 1), labels[routed].repeat(2), final_layer=False,
                     )
             torch.clear_autocast_cache()
-            self._set_phase("student", sample_sigma=sigma)
+            self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
             return self._run(x, timestep, y, labels)
         finally:
             self._set_phase(None)

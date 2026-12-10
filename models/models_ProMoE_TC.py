@@ -1,3 +1,7 @@
+from dataclasses import dataclass
+import threading
+import weakref
+
 import torch
 import torch.nn as nn
 from timm.models.vision_transformer import PatchEmbed
@@ -6,6 +10,113 @@ from .auxiliary_loss import AddAuxiliaryLoss, suppress_auxiliary_loss_backward
 from .moe_grouped_gemm import can_use_grouped_gemm, grouped_moe_mlp_forward
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 from .phase_metric import PhaseConditionedRoutingMetric
+
+
+_THREAD_MOE_STATE = threading.local()
+
+
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    """Return ``tensor._version`` for normal tensors, or ``None`` for inference tensors."""
+    if tensor.is_inference():
+        return None
+    return int(tensor._version)
+
+
+def _moe_runtime_state(block: nn.Module) -> dict:
+    """Per-thread transient forward state for a MoE block (deepcopy- & thread-safe)."""
+    states = getattr(_THREAD_MOE_STATE, "states", None)
+    if states is None:
+        states = weakref.WeakKeyDictionary()
+        _THREAD_MOE_STATE.states = states
+    state = states.get(block)
+    if state is None:
+        state = {
+            "label_partition": None,
+            "skip_contrastive_loss": False,
+            "zero_sync_contrastive": False,
+            "corr_context": None,
+            "corr_record": False,
+            "corr_delta": None,
+        }
+        states[block] = state
+    return state
+
+
+@dataclass(frozen=True)
+class LabelPartition:
+    """Cached per-pass image-level conditional/unconditional split of ``labels``.
+
+    Built once at the top of a DiT forward pass (1 tiny D2H read of ``B`` bools)
+    and shared across all MoE blocks in that pass, eliminating per-block
+    ``.any()`` / ``torch.where`` / boolean-indexing GPU-CPU synchronizations
+    while preserving exact conditional token order and matmul shapes.
+    """
+
+    labels: torch.Tensor
+    labels_version: int | None
+    batch_size: int
+    cond_image_idx: torch.Tensor
+    uncond_image_idx: torch.Tensor
+    all_cond: bool
+    has_cond: bool
+    has_uncond: bool
+    uncond_label: int = 1000
+    prefix_limit: int | None = None
+    prefix_cond_count: int = 0
+
+
+def build_label_partition(
+    labels: torch.Tensor,
+    *,
+    uncond_label: int = 1000,
+    prefix_limit: int | None = None,
+    expected_batch_size: int | None = None,
+) -> LabelPartition:
+    """Partition 1D image-level ``labels`` into conditional and unconditional indices."""
+    flat = labels.reshape(-1)
+    batch_size = int(flat.shape[0])
+    if expected_batch_size is not None and batch_size != expected_batch_size:
+        raise RuntimeError(
+            f"labels shape {tuple(labels.shape)} is invalid for batch_size={expected_batch_size}"
+        )
+    device = labels.device
+    uncond_flags = (flat == uncond_label).tolist()
+    cond_ids = [idx for idx, is_uncond in enumerate(uncond_flags) if not is_uncond]
+    uncond_ids = [idx for idx, is_uncond in enumerate(uncond_flags) if is_uncond]
+    all_cond = len(uncond_ids) == 0
+    has_cond = len(cond_ids) > 0
+    has_uncond = len(uncond_ids) > 0
+    if prefix_limit is None:
+        prefix_cond_count = 0
+    else:
+        prefix_cond_count = sum(1 for idx in cond_ids if idx < prefix_limit)
+    cond_image_idx = (
+        torch.arange(batch_size, device=device, dtype=torch.long)
+        if all_cond
+        else torch.tensor(cond_ids, device=device, dtype=torch.long)
+    )
+    uncond_image_idx = (
+        cond_image_idx.new_empty(0)
+        if not has_uncond
+        else (
+            torch.arange(batch_size, device=device, dtype=torch.long)
+            if not has_cond
+            else torch.tensor(uncond_ids, device=device, dtype=torch.long)
+        )
+    )
+    return LabelPartition(
+        labels=labels,
+        labels_version=_tensor_version(labels),
+        batch_size=batch_size,
+        cond_image_idx=cond_image_idx,
+        uncond_image_idx=uncond_image_idx,
+        all_cond=all_cond,
+        has_cond=has_cond,
+        has_uncond=has_uncond,
+        uncond_label=uncond_label,
+        prefix_limit=prefix_limit,
+        prefix_cond_count=prefix_cond_count,
+    )
 
 
 #################################################################################
@@ -86,11 +197,56 @@ class SparseMoeBlock(nn.Module):
         
         self._init_weights()
 
+    @property
+    def _label_partition(self):
+        return _moe_runtime_state(self)["label_partition"]
+
+    @_label_partition.setter
+    def _label_partition(self, value):
+        _moe_runtime_state(self)["label_partition"] = value
+
+    @property
+    def _skip_contrastive_loss(self):
+        return _moe_runtime_state(self)["skip_contrastive_loss"]
+
+    @_skip_contrastive_loss.setter
+    def _skip_contrastive_loss(self, value):
+        _moe_runtime_state(self)["skip_contrastive_loss"] = bool(value)
+
+    @property
+    def _zero_sync_contrastive(self):
+        return _moe_runtime_state(self)["zero_sync_contrastive"]
+
+    @_zero_sync_contrastive.setter
+    def _zero_sync_contrastive(self, value):
+        _moe_runtime_state(self)["zero_sync_contrastive"] = bool(value)
+
+    def set_label_partition(self, partition):
+        self._label_partition = partition
+
+    def _get_label_partition(self, labels, batch_size, *, uncond_label=1000, prefix_limit=None):
+        partition = self._label_partition
+        if (
+            partition is not None
+            and partition.labels is labels
+            and partition.labels_version is not None
+            and partition.labels_version == _tensor_version(labels)
+            and partition.batch_size == batch_size
+            and partition.uncond_label == uncond_label
+            and (prefix_limit is None or partition.prefix_limit == prefix_limit)
+        ):
+            return partition
+        return build_label_partition(
+            labels,
+            uncond_label=uncond_label,
+            prefix_limit=prefix_limit,
+            expected_batch_size=batch_size,
+        )
+
     def compute_router(self, hidden_states, labels, timestep=None):
         batch_size, seq_len, _ = hidden_states.shape
         device = hidden_states.device
         flat_input = hidden_states.view(-1, self.hidden_size)
-        flat_labels = labels.view(batch_size, 1).expand(-1, seq_len).reshape(-1)
 
         phase_timesteps = None
         if self.phase_metric is not None:
@@ -114,45 +270,35 @@ class SparseMoeBlock(nn.Module):
                     torch.sigmoid(torch.randn(batch_size, device=device))
                 )
 
-        if self.use_uncond_expert and flat_labels is not None:
-            uncond_mask = (flat_labels == 1000)
-            cond_mask = ~uncond_mask
+        if self.use_uncond_expert and labels is not None:
+            partition = self._get_label_partition(labels, batch_size)
+            all_cond = partition.all_cond
+            has_cond = partition.has_cond and seq_len > 0
+            has_uncond = partition.has_uncond and seq_len > 0
         else:
-            uncond_mask = None
-            cond_mask = torch.ones_like(flat_labels, dtype=torch.bool)
+            if labels is not None and labels.numel() != batch_size:
+                raise RuntimeError(
+                    f"labels shape {tuple(labels.shape)} is invalid for batch_size={batch_size}"
+                )
+            partition = None
+            all_cond = True
+            has_cond = batch_size > 0 and seq_len > 0
+            has_uncond = False
 
-        router_weights = torch.zeros(
-            batch_size * seq_len, self.top_k, device=device,
-        )
-        expert_indices = torch.zeros(
-            batch_size * seq_len, self.top_k, device=device, dtype=torch.long
-        )
-        
-        if uncond_mask is not None and uncond_mask.any():
-            uncond_positions = torch.where(uncond_mask)[0]
-            router_weights[uncond_positions, 0] = 1.0
-            expert_indices[uncond_positions] = self.num_experts - 1
-
-        if cond_mask.any():
-            cond_positions = torch.where(cond_mask)[0]
-            cond_input = flat_input[cond_positions]
-            
+        weights_dtype = torch.get_default_dtype()
+        if all_cond and has_cond:
+            cond_input = flat_input
             input_norm = F.normalize(cond_input, p=2, dim=1)
             cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
-            
             cos_sim = input_norm @ cluster_norm.T
 
             if self.phase_metric is not None:
-                cond_sample_idx = cond_positions // seq_len
-                cond_timesteps = phase_timesteps[cond_sample_idx]
+                cond_timesteps = phase_timesteps.repeat_interleave(seq_len)
                 metric_delta = self.phase_metric(
                     input_norm,
                     cluster_norm,
                     cond_timesteps,
                 )
-                # Keep the Base path untouched when the feature is disabled.
-                # Promotion here retains the phase residual's float32
-                # resolution before expert selection under autocast.
                 cos_sim = cos_sim + metric_delta
 
             if self.router_weight_mode == "softmax":
@@ -164,14 +310,63 @@ class SparseMoeBlock(nn.Module):
                 cond_weights = cos_sim
             else:
                 raise ValueError(f"Unsupported router_weight_mode: {self.router_weight_mode}")
-            
-            topk_scores, topk_idx = torch.topk(cond_weights, k=self.top_k, dim=1)
-            
-            router_weights[cond_positions] = topk_scores.to(router_weights.dtype)
-            expert_indices[cond_positions] = topk_idx
 
-        router_weights = router_weights.view(batch_size, seq_len, self.top_k)
-        expert_indices = expert_indices.view(batch_size, seq_len, self.top_k)
+            topk_scores, topk_idx = torch.topk(cond_weights, k=self.top_k, dim=1)
+            router_weights = topk_scores.to(weights_dtype).view(batch_size, seq_len, self.top_k)
+            expert_indices = topk_idx.view(batch_size, seq_len, self.top_k).clone()
+        else:
+            router_weights = torch.zeros(
+                batch_size, seq_len, self.top_k, device=device, dtype=weights_dtype,
+            )
+            expert_indices = torch.zeros(
+                batch_size, seq_len, self.top_k, device=device, dtype=torch.long,
+            )
+            if has_uncond:
+                router_weights[partition.uncond_image_idx, :, 0] = 1.0
+                expert_indices[partition.uncond_image_idx] = self.num_experts - 1
+
+            if has_cond:
+                cond_input = flat_input.view(batch_size, seq_len, self.hidden_size).index_select(
+                    0, partition.cond_image_idx
+                ).reshape(-1, self.hidden_size)
+                input_norm = F.normalize(cond_input, p=2, dim=1)
+                cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
+
+                cos_sim = input_norm @ cluster_norm.T
+
+                if self.phase_metric is not None:
+                    cond_timesteps = phase_timesteps.index_select(
+                        0, partition.cond_image_idx
+                    ).repeat_interleave(seq_len)
+                    metric_delta = self.phase_metric(
+                        input_norm,
+                        cluster_norm,
+                        cond_timesteps,
+                    )
+                    # Keep the Base path untouched when the feature is disabled.
+                    # Promotion here retains the phase residual's float32
+                    # resolution before expert selection under autocast.
+                    cos_sim = cos_sim + metric_delta
+
+                if self.router_weight_mode == "softmax":
+                    cond_weights = F.softmax(cos_sim, dim=1)
+                elif self.router_weight_mode == "sigmoid":
+                    sigmoid_scale = 1.0
+                    cond_weights = torch.sigmoid(cos_sim * sigmoid_scale)
+                elif self.router_weight_mode == "identity":
+                    cond_weights = cos_sim
+                else:
+                    raise ValueError(f"Unsupported router_weight_mode: {self.router_weight_mode}")
+
+                topk_scores, topk_idx = torch.topk(cond_weights, k=self.top_k, dim=1)
+
+                num_cond = int(partition.cond_image_idx.shape[0])
+                router_weights[partition.cond_image_idx] = topk_scores.to(
+                    router_weights.dtype
+                ).view(num_cond, seq_len, self.top_k)
+                expert_indices[partition.cond_image_idx] = topk_idx.view(
+                    num_cond, seq_len, self.top_k
+                )
 
         ### load balancing loss (not used in ProMoE)
         if self.training and self.alpha > 0.0:
@@ -264,82 +459,133 @@ class SparseMoeBlock(nn.Module):
         
         loss = load_balance_loss  # None
         ### routing contrastive loss
-        if self.training and self.routing_contrastive_lam > 0:
-            flat_labels = labels.view(batch_size, 1).expand(-1, seq_len).reshape(-1)
+        if (
+            self.training
+            and self.routing_contrastive_lam > 0
+            and not self._skip_contrastive_loss
+            and getattr(self, "_phase", None) != "teacher"
+        ):
             if self.use_uncond_expert:
-                uncond_mask = (flat_labels == 1000)
-                cond_mask = ~uncond_mask
+                partition = self._get_label_partition(labels, batch_size)
+                if partition.all_cond:
+                    cond_token_embeddings = flat_input
+                    cond_indices = flat_indices
+                elif partition.has_cond:
+                    cond_token_embeddings = flat_input.view(
+                        batch_size, seq_len, hidden_dim
+                    ).index_select(0, partition.cond_image_idx).reshape(-1, hidden_dim)
+                    cond_indices = expert_indices.index_select(
+                        0, partition.cond_image_idx
+                    ).reshape(-1, self.top_k)
+                else:
+                    cond_token_embeddings = flat_input[:0]
+                    cond_indices = flat_indices[:0]
             else:
-                cond_mask = torch.ones(batch_size * seq_len, dtype=torch.bool, device=hidden_states.device)
-            
-            cond_token_embeddings = flat_input[cond_mask]  # [num_cond_tokens, hidden_dim]
-            
+                cond_token_embeddings = flat_input
+                cond_indices = flat_indices
+
             if self.use_top_k_for_routing_contrastive:
-                # top-k
-                topk_expert_indices = expert_indices.view(batch_size * seq_len, self.top_k)[cond_mask]  # [num_cond_tokens, top_k]
-                cond_cluster_assignments = topk_expert_indices
+                cond_cluster_assignments = cond_indices  # [num_cond_tokens, top_k]
             else:
-                # top-1
-                top1_expert_indices = expert_indices.view(batch_size * seq_len, self.top_k)[:, 0]  # [batch_size * seq_len]
-                cond_cluster_assignments = top1_expert_indices[cond_mask]  # [num_cond_tokens]
-            
+                cond_cluster_assignments = cond_indices[:, 0]  # [num_cond_tokens]
+
             routing_contrastive_loss = self.compute_routing_contrastive_loss(
                 cond_token_embeddings,
                 cond_cluster_assignments,
                 use_top_k=self.use_top_k_for_routing_contrastive
             )
-            
+
             routing_contrastive_loss = routing_contrastive_loss * self.routing_contrastive_lam
             if loss is not None:
                 loss += routing_contrastive_loss
             else:
                 loss = routing_contrastive_loss
-        
+
         return final_output, loss
-    
+
     def compute_routing_contrastive_loss(self, token_embeddings, cluster_assignments, use_top_k=False):
         """
         cluster_centers: [num_clusters, hidden_size]
         token_embeddings: [num_tokens, hidden_size]
-        cluster_assignments: 
+        cluster_assignments:
             - use_top_k=False: [num_tokens]
             - use_top_k=True: [num_tokens, top_k]
         """
         cluster_centers = self.cluster_centers
         num_clusters = cluster_centers.size(0)
         device = cluster_centers.device
-        
-        cluster_means = []
-        valid_clusters = []
-        
-        for cluster_id in range(num_clusters):
-            if use_top_k:
-                mask = (cluster_assignments == cluster_id).any(dim=1)
-            else:
-                mask = (cluster_assignments == cluster_id)
-                     
-            if mask.sum() > 0:
-                cluster_mean = token_embeddings[mask].mean(dim=0, keepdim=True)
-                cluster_means.append(cluster_mean)
-                valid_clusters.append(cluster_id)
+        if token_embeddings.shape[0] == 0 or (not use_top_k and token_embeddings.shape[0] < 2):
+            # Zero-sync fast path matching the legacy early return so an all-uncond
+            # (or single-token top-1) batch leaves cluster_centers.grad as None with default dtype.
+            return torch.zeros((), device=device)
 
-        if len(valid_clusters) < 2:
-            return torch.tensor(0.0, device=device)
-        
-        cluster_means = torch.cat(cluster_means, dim=0)  # [num_valid_clusters, hidden_size]
-        valid_centers = cluster_centers[valid_clusters]  # [num_valid_clusters, hidden_size]
-        
-        centers_norm = F.normalize(valid_centers, p=2, dim=1)
-        means_norm = F.normalize(cluster_means, p=2, dim=1)
-        
+        work_dtype = token_embeddings.dtype
+        accum_dtype = (
+            torch.float32
+            if work_dtype in (torch.float16, torch.bfloat16)
+            else work_dtype
+        )
+
+        cluster_ids = torch.arange(
+            num_clusters,
+            device=device,
+            dtype=cluster_assignments.dtype,
+        )
+        if use_top_k:
+            membership = (
+                cluster_assignments.unsqueeze(-1)
+                == cluster_ids.view(1, 1, num_clusters)
+            ).any(dim=1)
+        else:
+            membership = (
+                cluster_assignments.reshape(-1, 1) == cluster_ids.unsqueeze(0)
+            )
+
+        with torch.autocast(device_type=device.type, enabled=False):
+            membership_f = membership.to(accum_dtype)
+            counts = membership_f.sum(dim=0)
+            valid = counts > 0
+            num_valid = valid.sum()
+            if not getattr(self, "_zero_sync_contrastive", False) and int(num_valid.item()) < 2:
+                return torch.zeros((), device=device)
+            sums = membership_f.T @ token_embeddings.to(accum_dtype)
+            cluster_means = (sums / counts.clamp_min(1).unsqueeze(1)).to(work_dtype)
+
+        row_active = valid & (num_valid >= 2)
+        safe_centers = torch.where(
+            row_active.unsqueeze(1),
+            cluster_centers,
+            cluster_centers.new_ones(()),
+        )
+        safe_means = torch.where(
+            row_active.unsqueeze(1),
+            cluster_means,
+            cluster_means.new_ones(()),
+        )
+        centers_norm = F.normalize(safe_centers, p=2, dim=1)
+        means_norm = F.normalize(safe_means, p=2, dim=1)
         sim_matrix = centers_norm @ means_norm.T
-        
-        temperature = self.routing_contrastive_temperature
-        labels = torch.arange(sim_matrix.size(0), device=device)
-        logits = sim_matrix / temperature
-        
-        loss = F.cross_entropy(logits, labels)
-        
+
+        logits = sim_matrix / self.routing_contrastive_temperature
+        eye_mask = torch.eye(num_clusters, device=device, dtype=torch.bool)
+        col_mask = (row_active.unsqueeze(1) & row_active.unsqueeze(0)) | eye_mask
+        masked_logits = logits.masked_fill(~col_mask, float("-inf"))
+        targets = torch.arange(num_clusters, device=device, dtype=torch.long)
+        per_row_nll = F.cross_entropy(masked_logits, targets, reduction="none")
+        nll_dtype = per_row_nll.dtype
+        reduce_dtype = (
+            torch.float32
+            if nll_dtype in (torch.float16, torch.bfloat16)
+            else nll_dtype
+        )
+        loss = (
+            torch.where(
+                row_active,
+                per_row_nll.to(reduce_dtype),
+                torch.zeros((), device=device, dtype=reduce_dtype),
+            ).sum()
+            / num_valid.clamp_min(1).to(reduce_dtype)
+        ).to(nll_dtype)
         return loss
 
     def _init_weights(self):
@@ -526,11 +772,29 @@ class DiT(nn.Module):
         t = self.t_embedder(timestep)                   # (N, D)
         y, labels = self.y_embedder(y, self.training)    # (N, D)
         c = t + y                                # (N, D)
-        for block in self.blocks:
-            if block.use_moe and block.mlp.phase_metric is not None:
-                x = block(x, c, labels, timestep)       # (N, T, D)
-            else:
-                x = block(x, c, labels)                 # (N, T, D)
+        moe_blocks = [block.mlp for block in self.blocks if block.use_moe]
+        partition = (
+            build_label_partition(labels, uncond_label=1000, expected_batch_size=x.shape[0])
+            if moe_blocks
+            else None
+        )
+        prev_state = [
+            (moe_block._label_partition, moe_block._zero_sync_contrastive)
+            for moe_block in moe_blocks
+        ]
+        try:
+            for moe_block in moe_blocks:
+                moe_block.set_label_partition(partition)
+                moe_block._zero_sync_contrastive = True
+            for block in self.blocks:
+                if block.use_moe and block.mlp.phase_metric is not None:
+                    x = block(x, c, labels, timestep)       # (N, T, D)
+                else:
+                    x = block(x, c, labels)                 # (N, T, D)
+        finally:
+            for moe_block, (prev_partition, prev_zero_sync) in zip(moe_blocks, prev_state):
+                moe_block.set_label_partition(prev_partition)
+                moe_block._zero_sync_contrastive = prev_zero_sync
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
 

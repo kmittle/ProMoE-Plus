@@ -126,7 +126,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import PatchEmbed
 
-from .models_ProMoE_TC import AddAuxiliaryLoss
+from .models_ProMoE_TC import AddAuxiliaryLoss, _moe_runtime_state, build_label_partition
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
@@ -459,12 +459,33 @@ class CorrRouterBlockMixin:
     latest recorded pass.
     """
 
-    _corr_context = None
-    _corr_record = False
-    _corr_delta = None
     last_corr_bins = None
     last_corr_extrema = None
     gate_score_source = "corrected"
+
+    @property
+    def _corr_context(self):
+        return _moe_runtime_state(self)["corr_context"]
+
+    @_corr_context.setter
+    def _corr_context(self, value):
+        _moe_runtime_state(self)["corr_context"] = value
+
+    @property
+    def _corr_record(self):
+        return _moe_runtime_state(self)["corr_record"]
+
+    @_corr_record.setter
+    def _corr_record(self, value):
+        _moe_runtime_state(self)["corr_record"] = bool(value)
+
+    @property
+    def _corr_delta(self):
+        return _moe_runtime_state(self)["corr_delta"]
+
+    @_corr_delta.setter
+    def _corr_delta(self, value):
+        _moe_runtime_state(self)["corr_delta"] = value
 
     def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
                          *, delta_bound=None, delta_zero_mean=False, use_token_input=False,
@@ -520,23 +541,24 @@ class CorrRouterBlockMixin:
                     f"invalid corrector_batch_limit {corrector_batch_limit!r} for batch_size={batch_size}"
                 )
         flat_input = hidden_states.view(-1, self.hidden_size)
-        flat_labels = labels.view(batch_size, 1).expand(-1, seq_len).reshape(-1)
         # use_uncond_expert is required (init_corr_router).
-        uncond_mask = flat_labels == UNCOND_LABEL
-        cond_mask = ~uncond_mask
+        partition = self._get_label_partition(
+            labels,
+            batch_size,
+            uncond_label=UNCOND_LABEL,
+            prefix_limit=corrector_batch_limit,
+        )
 
-        router_weights = torch.zeros(batch_size * seq_len, self.top_k, device=device)
-        expert_indices = torch.zeros(batch_size * seq_len, self.top_k, device=device, dtype=torch.long)
-        if uncond_mask.any():
-            uncond_positions = torch.where(uncond_mask)[0]
-            router_weights[uncond_positions, 0] = 1.0
-            expert_indices[uncond_positions] = self.num_experts - 1
-
+        weights_dtype = torch.get_default_dtype()
         delta = None
-        if cond_mask.any():
-            cond_positions = torch.where(cond_mask)[0]
+        if partition.has_cond and seq_len > 0:
+            if partition.all_cond:
+                conditional_tokens = flat_input
+            else:
+                conditional_tokens = flat_input.view(
+                    batch_size, seq_len, self.hidden_size
+                ).index_select(0, partition.cond_image_idx).reshape(-1, self.hidden_size)
             # The conference cosines, operation for operation.
-            conditional_tokens = flat_input[cond_positions]
             input_norm = F.normalize(conditional_tokens, p=2, dim=1)
             cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
             cos_sim = input_norm @ cluster_norm.T
@@ -544,20 +566,40 @@ class CorrRouterBlockMixin:
                 correction_context = context
                 if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
                     correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
-                delta = self._correction(cos_sim, cond_positions, seq_len, correction_context)
+                delta = self._correction_for_images(
+                    cos_sim,
+                    partition.cond_image_idx,
+                    seq_len,
+                    correction_context,
+                    all_cond=partition.all_cond,
+                )
                 routing_scores = cos_sim + delta.to(cos_sim.dtype)
             else:
-                token_limit = corrector_batch_limit * seq_len
-                corr_selector = cond_positions < token_limit
-                if bool(corr_selector.any()):
-                    corr_positions = cond_positions[corr_selector]
-                    corr_cos = cos_sim[corr_selector]
+                prefix_cond_count = partition.prefix_cond_count
+                if prefix_cond_count > 0:
+                    prefix_token_count = prefix_cond_count * seq_len
+                    prefix_cond_idx = partition.cond_image_idx[:prefix_cond_count]
+                    corr_cos = cos_sim[:prefix_token_count]
                     correction_context = context
                     if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
-                        correction_context = {**context, "hidden_tokens": conditional_tokens[corr_selector].detach()}
-                    corr_delta = self._correction(corr_cos, corr_positions, seq_len, correction_context)
-                    routing_scores = cos_sim.clone()
-                    routing_scores[corr_selector] = corr_cos + corr_delta.to(cos_sim.dtype)
+                        correction_context = {
+                            **context,
+                            "hidden_tokens": conditional_tokens[:prefix_token_count].detach(),
+                        }
+                    corr_delta = self._correction_for_images(
+                        corr_cos,
+                        prefix_cond_idx,
+                        seq_len,
+                        correction_context,
+                        all_cond=(prefix_cond_count == corrector_batch_limit),
+                    )
+                    if prefix_token_count == cos_sim.shape[0]:
+                        routing_scores = corr_cos + corr_delta.to(cos_sim.dtype)
+                    else:
+                        routing_scores = torch.cat(
+                            (corr_cos + corr_delta.to(cos_sim.dtype), cos_sim[prefix_token_count:]),
+                            dim=0,
+                        )
                 else:
                     routing_scores = cos_sim
             topk_scores, topk_idx = torch.topk(routing_scores, k=self.top_k, dim=1)
@@ -565,16 +607,35 @@ class CorrRouterBlockMixin:
                 gate_scores = cos_sim.gather(1, topk_idx)
             else:
                 gate_scores = topk_scores
-            router_weights[cond_positions] = gate_scores.to(router_weights.dtype)
-            expert_indices[cond_positions] = topk_idx
+            if partition.all_cond:
+                router_weights = gate_scores.to(weights_dtype).view(batch_size, seq_len, self.top_k)
+                expert_indices = topk_idx.view(batch_size, seq_len, self.top_k).clone()
+            else:
+                router_weights = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=weights_dtype)
+                expert_indices = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=torch.long)
+                router_weights[partition.uncond_image_idx, :, 0] = 1.0
+                expert_indices[partition.uncond_image_idx] = self.num_experts - 1
+                num_cond = int(partition.cond_image_idx.shape[0])
+                router_weights[partition.cond_image_idx] = gate_scores.to(router_weights.dtype).view(
+                    num_cond, seq_len, self.top_k
+                )
+                expert_indices[partition.cond_image_idx] = topk_idx.view(num_cond, seq_len, self.top_k)
             if self._corr_record:
-                self._record_correction(cos_sim, delta, gate_scores, topk_idx, cond_positions, seq_len, context)
+                sample_index = partition.cond_image_idx.repeat_interleave(seq_len)
+                self._record_correction(
+                    cos_sim, delta, gate_scores, topk_idx, None, seq_len, context, sample_index=sample_index
+                )
             if self.gate_score_source == "base" and torch.is_grad_enabled():
                 # Base gates remove the FM path through delta. Keep a zero
                 # graph edge after the in-place gate assignment so DDP still
                 # sees every corrector parameter for an all-conditional batch.
                 router_weights = router_weights + 0.0 * delta.sum()
         else:
+            router_weights = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=weights_dtype)
+            expert_indices = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=torch.long)
+            if partition.has_uncond:
+                router_weights[:, :, 0] = 1.0
+                expert_indices.fill_(self.num_experts - 1)
             if torch.is_grad_enabled():
                 # No prototype-routed token here: keep the prototypes and the
                 # corrector in the graph with zero weight, since DDP expects a
@@ -593,8 +654,6 @@ class CorrRouterBlockMixin:
                     [-float("inf"), float("inf"), -float("inf")], device=device
                 )
 
-        router_weights = router_weights.view(batch_size, seq_len, self.top_k)
-        expert_indices = expert_indices.view(batch_size, seq_len, self.top_k)
         router_output = (router_weights, expert_indices, None)
         # The corrections of the prototype-routed tokens, in flat order, for a
         # subclass loss on the corrected scores (the clean-route alignment).
@@ -604,18 +663,34 @@ class CorrRouterBlockMixin:
             self._router_output = router_output
         return router_output
 
-    def _correction(self, cos_sim, cond_positions, seq_len, context):
-        sample_index = torch.div(cond_positions, seq_len, rounding_mode="floor")
-        reference_embed = context["reference_embed"].reshape(-1, self.hidden_size)[cond_positions]
+    def _correction_for_images(self, cos_sim, cond_image_idx, seq_len, context, *, all_cond=False):
         sample_hidden = self.corrector.sample_hidden(context["condition"], context["reference_sigma_embed"])
+        if all_cond:
+            reference_embed = context["reference_embed"].reshape(-1, self.hidden_size)
+            sample_hidden_cond = sample_hidden
+        else:
+            reference_embed = context["reference_embed"].index_select(0, cond_image_idx).reshape(-1, self.hidden_size)
+            sample_hidden_cond = sample_hidden.index_select(0, cond_image_idx)
+        # Expanding image-level hidden states directly avoids token index allocation
+        # and uses SumBackward0 instead of sequential BF16 IndexBackward0 accumulation
+        # (matching exact FP32 backward gradients far more accurately under BF16 autocast).
+        sample_hidden_tokens = (
+            sample_hidden_cond.unsqueeze(1)
+            .expand(-1, seq_len, -1)
+            .reshape(-1, sample_hidden_cond.shape[-1])
+        )
         return self.corrector(
-            reference_embed, cos_sim.detach(), sample_hidden[sample_index], hidden_tokens=context.get("hidden_tokens"),
+            reference_embed,
+            cos_sim.detach(),
+            sample_hidden_tokens,
+            hidden_tokens=context.get("hidden_tokens"),
         )
 
     @torch.no_grad()
-    def _record_correction(self, cos_sim, delta, topk_scores, topk_idx, cond_positions, seq_len, context):
+    def _record_correction(self, cos_sim, delta, topk_scores, topk_idx, cond_positions, seq_len, context, *, sample_index=None):
         device = cos_sim.device
-        sample_index = torch.div(cond_positions, seq_len, rounding_mode="floor")
+        if sample_index is None:
+            sample_index = torch.div(cond_positions, seq_len, rounding_mode="floor")
         sigma = context["sample_sigma"].to(device=device, dtype=torch.float32)[sample_index]
         referenced = context["has_reference"].to(device=device)[sample_index].float()
         is_null_reference = context.get("is_null_reference")
@@ -959,6 +1034,27 @@ class DiT(nn.Module):
         t = self.t_embedder(timestep)                   # (N, D)
         c = t + y                                # (N, D)
         blocks = self.moe_blocks()
+        partition_prefix_limit = (
+            corrector_batch_limit
+            if corrector_batch_limit is not None
+            else output_batch_limit
+        )
+        partition = (
+            build_label_partition(
+                labels,
+                uncond_label=UNCOND_LABEL,
+                prefix_limit=partition_prefix_limit,
+                expected_batch_size=batch_size,
+            )
+            if blocks
+            else None
+        )
+        skip_contrastive = (
+            not torch.is_grad_enabled()
+            and not record
+            and all(getattr(block, "_phase", None) is None for block in blocks)
+        )
+        context = None
         if reference is not None:
             if corrector_batch_limit is None:
                 context = self._corr_context(reference, c, timestep)
@@ -972,15 +1068,33 @@ class DiT(nn.Module):
             ):
                 context["is_null_reference"] = self._last_corr_null_reference_mask
                 self._last_corr_null_reference_mask = None
-            for block in blocks:
-                block.set_corr_context(context, record=record)
+        prev_state = [
+            (
+                block._label_partition,
+                block._skip_contrastive_loss,
+                block._zero_sync_contrastive,
+                block._corr_context,
+                block._corr_record,
+                block._corr_delta,
+            )
+            for block in blocks
+        ]
         try:
+            for block in blocks:
+                block.set_label_partition(partition)
+                block._skip_contrastive_loss = skip_contrastive
+                block._zero_sync_contrastive = True
+                block.set_corr_context(context, record=record)
             for block in self.blocks:
                 x = block(x, c, labels)                 # (N, T, D)
         finally:
-            if reference is not None:
-                for block in blocks:
-                    block.set_corr_context(None)
+            for block, (prev_partition, prev_skip, prev_zero_sync, prev_ctx, prev_rec, prev_delta) in zip(blocks, prev_state):
+                block.set_label_partition(prev_partition)
+                block._skip_contrastive_loss = prev_skip
+                block._zero_sync_contrastive = prev_zero_sync
+                block._corr_context = prev_ctx
+                block._corr_record = prev_rec
+                block._corr_delta = prev_delta
         if not final_layer:
             return None
         if output_batch_limit is not None:
@@ -990,10 +1104,12 @@ class DiT(nn.Module):
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
         return x
 
-    def _training_reference(self, x, timestep, sigma, y, labels, generator, *, z=None, noise=None):
+    def _training_reference(self, x, timestep, sigma, y, labels, generator, *, z=None, noise=None,
+                            record_diagnostics=True):
         """The reference of every image of a training batch (see the module docstring)."""
         reference, _ = self._training_reference_with_estimate(
-            x, timestep, sigma, y, labels, generator, z=z, noise=noise
+            x, timestep, sigma, y, labels, generator, z=z, noise=noise,
+            record_diagnostics=record_diagnostics,
         )
         return reference
 
@@ -1036,7 +1152,7 @@ class DiT(nn.Module):
 
     def _training_reference_with_estimate(self, x, timestep, sigma, y, labels, generator,
                                          *, z=None, noise=None, estimate_all=False,
-                                         final_reference_run=None):
+                                         final_reference_run=None, record_diagnostics=True):
         """Return (student reference, unmasked estimate).
 
         With estimate_all, every conditional image gets a meaningful teacher
@@ -1129,16 +1245,21 @@ class DiT(nn.Module):
         if null_estimate is not None:
             reference_x0[null_reference] = null_estimate.to(reference_x0.dtype)
         final_sigmas = sigma if self.reference_mode in CURRENT_REFERENCE_MODES else previous_sigmas
-        reference_sigma[use_reference] = final_sigmas[use_reference]
-        self.last_corr_reference = torch.stack([
-            use_reference.sum().float(),
-            routed.sum().float(),
-            (reference_sigma - sigma)[use_reference].sum(),
-        ]).detach()
-        self.last_corr_null_ref_count = (
-            reference_sigma.new_zeros(()) if null_reference is None else null_reference.sum().float()
-        )
-        self._last_corr_null_reference_mask = None if null_reference is None else null_reference.detach()
+        reference_sigma = torch.where(use_reference, final_sigmas.to(reference_sigma.dtype), reference_sigma)
+        if record_diagnostics:
+            self.last_corr_reference = torch.stack([
+                use_reference.sum().float(),
+                routed.sum().float(),
+                ((reference_sigma - sigma) * use_reference.float()).sum(),
+            ]).detach()
+            self.last_corr_null_ref_count = (
+                reference_sigma.new_zeros(()) if null_reference is None else null_reference.sum().float()
+            )
+            self._last_corr_null_reference_mask = None if null_reference is None else null_reference.detach()
+        else:
+            self.last_corr_reference = None
+            self.last_corr_null_ref_count = None
+            self._last_corr_null_reference_mask = None
         return (reference_x0, reference_sigma, use_reference, sigma), full_estimate
 
     def _eval_reference(self, x, reference_x0, reference_sigma, *, skip_when_none=False):
@@ -1157,7 +1278,7 @@ class DiT(nn.Module):
 
     def forward(self, x, timestep, context, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, corr_router_z=None, corr_router_noise=None,
-                corr_skip_no_ref_corrector=False, **kwargs):
+                corr_skip_no_ref_corrector=False, record_diagnostics=True, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -1170,9 +1291,12 @@ class DiT(nn.Module):
         corr_reference_x0 / corr_reference_sigma: eval only, the previous sampling step's
             estimate of the clean latent and its noise level; omitted at the first step.
         corr_skip_no_ref_corrector: eval only, use base routing when both reference inputs are absent.
+        record_diagnostics: when False during training, skip detached logging stats.
         """
         if not isinstance(corr_skip_no_ref_corrector, bool):
             raise ValueError("corr_skip_no_ref_corrector must be a boolean")
+        if not isinstance(record_diagnostics, bool):
+            raise ValueError("record_diagnostics must be a boolean")
         if self.training and corr_skip_no_ref_corrector:
             raise ValueError("corr_skip_no_ref_corrector is for sampling only")
         if not self.training:
@@ -1189,16 +1313,22 @@ class DiT(nn.Module):
         if corr_reference_x0 is not None or corr_reference_sigma is not None:
             raise ValueError("corr_router builds its own training reference; corr_reference_* is for sampling")
 
+        if not record_diagnostics:
+            for block in self.moe_blocks():
+                block.last_corr_bins = None
+                block.last_corr_extrema = None
+
         y, labels = self.y_embedder(context, True)
         sigma = corr_router_sigma.reshape(-1).float()
         try:
             reference = self._training_reference(
-                x, timestep, sigma, y, labels, corr_router_generator, z=corr_router_z, noise=corr_router_noise
+                x, timestep, sigma, y, labels, corr_router_generator, z=corr_router_z, noise=corr_router_noise,
+                record_diagnostics=record_diagnostics,
             )
             # The no-grad passes above left history-free weight casts in the
             # autocast cache; drop them so this pass casts afresh (see _corr_context).
             torch.clear_autocast_cache()
-            return self._run(x, timestep, y, labels, reference, record=True)
+            return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
         finally:
             self._last_corr_null_reference_mask = None
 

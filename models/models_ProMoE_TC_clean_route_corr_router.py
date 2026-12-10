@@ -68,7 +68,7 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
     align_detach_base = False
     _teacher_batch_offset = 0
 
-    def set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0):
+    def set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0, record_diagnostics=True):
         if (
             not isinstance(teacher_batch_offset, int)
             or isinstance(teacher_batch_offset, bool)
@@ -77,7 +77,7 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
             raise ValueError(f"invalid teacher_batch_offset {teacher_batch_offset!r}")
         if teacher_batch_offset > 0 and phase != "teacher":
             raise ValueError("teacher_batch_offset is only valid in the teacher phase")
-        super().set_phase(phase, sample_sigma=sample_sigma)
+        super().set_phase(phase, sample_sigma=sample_sigma, record_diagnostics=record_diagnostics)
         self._teacher_batch_offset = teacher_batch_offset
 
     def forward(self, hidden_states, labels, timestep=None):
@@ -95,12 +95,28 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
         self._router_output = None
 
         teacher_hidden = hidden_states[offset:]
-        teacher_labels = labels[offset:]
         teacher_indices = expert_indices[offset:]
         batch_size, seq_len, _ = teacher_hidden.shape
-        routed = self._prototype_routed_tokens(teacher_labels, batch_size, seq_len)
-        tokens = teacher_hidden.reshape(-1, self.hidden_size)[routed]
-        indices = teacher_indices.reshape(-1, self.top_k)[routed]
+        if self.use_uncond_expert:
+            partition = self._get_label_partition(
+                labels,
+                hidden_states.shape[0],
+                uncond_label=UNCOND_LABEL,
+                prefix_limit=offset,
+            )
+            suffix_cond_idx = partition.cond_image_idx[partition.prefix_cond_count:] - offset
+            if suffix_cond_idx.numel() == batch_size:
+                tokens = teacher_hidden.reshape(-1, self.hidden_size)
+                indices = teacher_indices.reshape(-1, self.top_k)
+            elif suffix_cond_idx.numel() > 0:
+                tokens = teacher_hidden.index_select(0, suffix_cond_idx).reshape(-1, self.hidden_size)
+                indices = teacher_indices.index_select(0, suffix_cond_idx).reshape(-1, self.top_k)
+            else:
+                tokens = teacher_hidden.reshape(-1, self.hidden_size)[:0]
+                indices = teacher_indices.reshape(-1, self.top_k)[:0]
+        else:
+            tokens = teacher_hidden.reshape(-1, self.hidden_size)
+            indices = teacher_indices.reshape(-1, self.top_k)
         cosines = self._alignment_cosines(tokens)
         self._record_teacher(tokens, indices, cosines, seq_len)
         return final_output, None
@@ -167,14 +183,19 @@ class DiT(CorrRouterDiT):
             )
         self.is_clean_route_model = True
 
-    def _set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0):
+    def _set_phase(self, phase, sample_sigma=None, teacher_batch_offset=0, record_diagnostics=True):
         for block in self.moe_blocks():
-            block.set_phase(phase, sample_sigma=sample_sigma, teacher_batch_offset=teacher_batch_offset)
+            block.set_phase(
+                phase,
+                sample_sigma=sample_sigma,
+                teacher_batch_offset=teacher_batch_offset,
+                record_diagnostics=record_diagnostics,
+            )
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, training_step=None,
-                corr_skip_no_ref_corrector=False, **kwargs):
+                corr_skip_no_ref_corrector=False, record_diagnostics=True, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -188,9 +209,12 @@ class DiT(CorrRouterDiT):
         corr_reference_x0 / corr_reference_sigma: eval only, as in models_ProMoE_TC_corr_router.
         corr_skip_no_ref_corrector: eval only, use base routing when both reference inputs are absent.
         training_step: absolute optimizer step for the optional clean-route KL schedule.
+        record_diagnostics: when False during training, skip detached logging stats.
         """
         if not isinstance(corr_skip_no_ref_corrector, bool):
             raise ValueError("corr_skip_no_ref_corrector must be a boolean")
+        if not isinstance(record_diagnostics, bool):
+            raise ValueError("record_diagnostics must be a boolean")
         if not self.training:
             return super().forward(
                 x, timestep, context,
@@ -214,6 +238,9 @@ class DiT(CorrRouterDiT):
         align_scale = clean_route_align_scale(training_step, self.align_start_step, self.align_warmup_steps)
         for block in self.moe_blocks():
             block.align_scale = align_scale
+            if not record_diagnostics:
+                block.last_corr_bins = None
+                block.last_corr_extrema = None
 
         # Draw the class-label dropout once: every pass sees the same labels.
         y, labels = self.y_embedder(context, True)
@@ -225,13 +252,14 @@ class DiT(CorrRouterDiT):
                 reference, teacher_estimate = self._training_reference_with_estimate(
                     x, timestep, sigma, y, labels, corr_router_generator,
                     z=clean_route_z, noise=clean_route_noise, estimate_all=True,
+                    record_diagnostics=record_diagnostics,
                 )
                 if bool(routed_images.any()):
                     ratio = self.teacher_sigma_ratio
                     teacher_x = teacher_estimate[routed_images]
                     teacher_t = timestep[routed_images] * ratio
                     with torch.no_grad():
-                        self._set_phase("teacher")
+                        self._set_phase("teacher", record_diagnostics=record_diagnostics)
                         # No reference: the teacher routes by the uncorrected cosines.
                         self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
             elif bool(routed_images.any()):
@@ -262,7 +290,11 @@ class DiT(CorrRouterDiT):
                     merged_y = torch.cat((ref_y, teacher_y), dim=0)
                     merged_labels = torch.cat((ref_labels, teacher_labels), dim=0)
                     with torch.no_grad():
-                        self._set_phase("teacher", teacher_batch_offset=ref_batch)
+                        self._set_phase(
+                            "teacher",
+                            teacher_batch_offset=ref_batch,
+                            record_diagnostics=record_diagnostics,
+                        )
                         run_kwargs = {"output_batch_limit": ref_batch}
                         if ref_reference is not None:
                             run_kwargs["corrector_batch_limit"] = ref_batch
@@ -274,22 +306,24 @@ class DiT(CorrRouterDiT):
                     x, timestep, sigma, y, labels, corr_router_generator,
                     z=clean_route_z, noise=clean_route_noise,
                     final_reference_run=fused_reference_and_teacher_run,
+                    record_diagnostics=record_diagnostics,
                 )
                 if not teacher_recorded:
                     # Every conditional image dropped its reference (zero mode): run clean teacher alone.
                     teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
                     with torch.no_grad():
-                        self._set_phase("teacher")
+                        self._set_phase("teacher", record_diagnostics=record_diagnostics)
                         self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
             else:
                 reference = self._training_reference(
-                    x, timestep, sigma, y, labels, corr_router_generator, z=clean_route_z, noise=clean_route_noise
+                    x, timestep, sigma, y, labels, corr_router_generator, z=clean_route_z, noise=clean_route_noise,
+                    record_diagnostics=record_diagnostics,
                 )
             # The no-grad passes above left history-free weight casts in the
             # autocast cache; drop them so the student casts afresh.
             torch.clear_autocast_cache()
-            self._set_phase("student", sample_sigma=sigma)
-            return self._run(x, timestep, y, labels, reference, record=True)
+            self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
+            return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
         finally:
             self._last_corr_null_reference_mask = None
             self._set_phase(None)
