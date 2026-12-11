@@ -1,6 +1,6 @@
 # GEMINI.md — ProMoE-Plus Project Context & Operating Rules
 
-> **Scope & Size Note**: This file is the concise, always-loaded source of truth for Gemini / Antigravity sessions (kept well under the 24 KB per-file rule cap so it is never truncated, unlike the larger historical `AGENTS.md` / `CLAUDE.md`). Synced to branch `repa` after `58cfbcb` (2026-12-06). For encyclopedic historical variant details, consult `CLAUDE.md` and `doc/design-todo.md` on demand.
+> **Scope & Size Note**: This file is the concise, always-loaded source of truth for Gemini / Antigravity sessions (kept well under the 24 KB per-file rule cap so it is never truncated, unlike the larger historical `AGENTS.md` / `CLAUDE.md`). Synced to branch `repa` after `58cfbcb` (2026-12-06). For encyclopedic historical variant details, consult `CLAUDE.md` and `doc/roadmap/design-todo.md` on demand.
 
 ---
 
@@ -116,7 +116,7 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 | `11_02` | `clean + detach_base` (`zero 0.5`) | `26.81 / 7.60` | `20.54 / 5.15` | **`align_detach_base=True` big jump**, but `s_max` rose to `0.473` |
 | `11_15` | `est + detach_base` (`zero 0.5`) | `27.39 / 7.77` | `21.31 / 5.18` | `estimated` lowers `s_max` (`0.379`) vs `clean` (`0.473`) |
 | `11_15` | `corr_router_previous_gap4` (`skip_intervals=[4]`, no KL) | `29.36 / 8.97` | `21.64 / 5.56` | Diagnostic upper bound for 250-step gap mismatch only; never deploy fixed gap |
-| `11_19` | `est + detach_base + no_ref_drop` | `23.07 / 7.82` | `17.28 / 5.49` | Huge CFG 1.0 gain, CFG 1.5 slight regression (optimal CFG shifted right to `1.70`: `7.29`) |
+| `11_19` | `est + detach_base + no_ref_drop` | `23.07 / 7.82` | `17.28 / 5.49` | Huge CFG 1.0 gain, CFG 1.5 slight regression (300K tested CFG min at `1.70`: `7.29`; `drop=0.5` not swept) |
 | `11_25` | `clean + detach_base + no_ref_drop` | `22.73 / 8.02` | **`17.02`** `/ 5.57` | Best CFG 1.0 FID so far |
 | `11_25` | `est + detach_base + null_class 0.25` | `25.32 / 7.67` | **`18.88 / 5.01`** | **Current overall / CFG 1.5 SOTA** (`s_max=0.281`, `gate_neg=8.06%`) |
 | `12_03` | `skip_step0_500k` (paired re-eval of `11_25` SOTA) | — | `18.92 / 5.02` | Skipping step-0 corrector has negligible effect; step-0 zero-ref gap is non-issue at B |
@@ -158,7 +158,10 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 
 ## 7. Companion Documentation Pointers
 
-- `doc/design-todo.md` — Maintained Chinese roadmap and per-batch experiment contracts (read top sections first).
+- `doc/README.md` — Categorized index of `doc/` (`guides/`, `roadmap/`, `analysis/`, `templates/`, `archive/`).
+- `doc/guides/ProMoE-REPA.md` — Concise GPU-server runbook (env setup, resume, acceleration, troubleshooting).
+- `doc/roadmap/design-todo.md` & `doc/roadmap/todo.md` — Maintained Chinese roadmap, per-batch experiment contracts, and pending P1 ablation TODOs.
+- `doc/analysis/ablation-summary-2026-11-11_to_2026-12-11.md` — 30-day finished ablation comparison table and mechanistic conclusions.
 - `CLAUDE.md` — Full historical architecture encyclopedia (all ~25 variant families, REPA/MoS conventions, skills reference).
 - `AGENTS.md` — Legacy repo rules & early experiment policies (78 KB; exceeds 24 KB rule limit so tail is truncated in Antigravity).
 - `_previous_results/inspection-report.md` — Archived audit report of all 2026-10-01 to 2026-12-03 logs and mainline code.

@@ -18,7 +18,7 @@ Shared defaults and helpers:
 - `utils.py`: `deep_update`, `find_free_port`, VAE caching/loading (`load_vae`), `TrainingMonitor`, CLI list parsers, and Inception utilities.
 - `scripts/check_output_dir.py`: output-directory collision guard for new or rerun experiments.
 - `scripts/template.sh`: required base pattern for new train + sample + eval experiment wrappers.
-- `doc/ProMoE-REPA.md`: repo-level guide for current REPA / MoS-REPA workflows and variants.
+- `doc/guides/ProMoE-REPA.md`: repo-level server operations runbook and legacy REPA / MoS-REPA quick reference.
 
 Main code layout:
 
@@ -70,15 +70,16 @@ Top-level wrappers:
 
 Companion documentation:
 
-- `doc/ProMoE-REPA.md`: detailed REPA / MoS-REPA workflow, configuration reference, and FAQ.
+- `doc/README.md`: categorized index of `doc/` (`guides/`, `roadmap/`, `analysis/`, `templates/`, `archive/`).
+- `doc/guides/ProMoE-REPA.md`: GPU-server runbook, env setup, resume, acceleration, and legacy REPA / MoS-REPA reference.
 - `analyses/README.md`: analysis entrypoint overview; keep per-script usage in matching `analyses/<basename>.md` files.
 - `plans/`: implementation plans for standard REPA and MoS cross-alignment variants.
-- `doc/contrastive-label-smoothing.md`: LS-Reg design, experiment matrix, and evaluation discipline.
-- `doc/load-balance-design.md`: explicit load-balance intervention design notes (reference only).
+- `doc/archive/contrastive-label-smoothing.md`: archived LS-Reg design, experiment matrix, and evaluation discipline.
+- `doc/archive/load-balance-design.md`: archived explicit load-balance intervention design notes (reference only).
 - `.claude/skills/`: project-local workflow descriptions for inspect/check/new-experiment/rerun-experiment/command-table/describe-experiment helpers; useful as procedural reference even when not running Claude slash commands.
 - `.agents/skills/`: active Codex workflow definitions. For Codex experiment work, use `command-table`, `describe-experiment`, `new-experiment`, and `rerun-experiment` from this directory rather than translating Claude slash-command mechanics literally.
 - `.codex/skills/`: project-local Codex helper skills.
-- `doc/implementation-plan.md`: Chinese draft plan for a future attention-weighted same-expert same-image alignment family; reference only, not current code.
+- `doc/archive/implementation-plan.md`: archived Chinese draft plan for a future attention-weighted same-expert same-image alignment family; reference only, not current code.
 - `_previous_results/`: archived experiment result tables and renders. They are reference data only; no current queue or training script reads them.
 
 Outputs follow:
@@ -152,7 +153,7 @@ targets. The three new classes are registered in train.py and merged by sample.p
 **Current user-confirmed experiment list (2026-10-31; still being extended).**
 The user reopened the complete `B_clean_route_student_ratio0_corr_router_cfg_ref`
 method for scale-up and ablations. Keep the maintained list in
-[`doc/design-todo.md`](doc/design-todo.md), under its 2026-10-31 section.
+[`doc/roadmap/design-todo.md`](doc/roadmap/design-todo.md), under its 2026-10-31 section.
 L and XL are required scale-up runs using the current B method/training
 hyperparameters, with standard backbone dimensions for each scale and no
 distillation delay or warmup. Delay-at-100K and warmup-to-200K ablations belong

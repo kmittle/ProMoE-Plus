@@ -12,7 +12,7 @@
 | `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap` | `corr_router_config.reference_time_mode: log_gap` | 用当前 timestep 与参考 sigma 的连续相对步距对数正余弦 66 维编码替换 sigma_ref MLP 输入 |
 
 四个开关默认分别为 `sum`、`true`、`corrected` 与 `sigma_ref`，缺省或显式默认值保持当前 HEAD 的初始化、前向、日志和梯度逐 bit 兼容。训练在 300K 评估 CFG 1.0/1.5 各 50K，只有两档 FID 严格低于 30.86/9.73 才续训各自权重至 500K。
-[启动索引](../scripts/_run_times/2026_12_06/commands.md)
+[启动索引](../../scripts/_run_times/2026_12_06/commands.md)
 
 ## Corrector 输出约束与输入消融（2026-12-04）
 
@@ -33,7 +33,7 @@
 
 四组均使用 4 卡、seed 0、CFG 融合参考。各 checkpoint 以 250 步采样，CFG 1.0
 和 1.5 各评 50K。300K 两档 FID 分别严格低于 30.86 和 9.73 才续训同一实验至 500K。
-[启动索引（已并入 2026_12_06）](../scripts/_run_times/2026_12_06/commands.md)
+[启动索引（已并入 2026_12_06）](../../scripts/_run_times/2026_12_06/commands.md)
 
 ## 采样首步 corrector 与参考侧 null-class 扫描（2026-12-03）
 
@@ -49,11 +49,11 @@ estimated teacher 新增 0.35 / 0.5 / 0.75。按同概率比较两类 teacher，
 比较 null-class 替换概率。均保留 t=1000 的学生参考置零、detach-base KL 和默认首步
 采样路径。4 卡运行，300K 和 500K 以 250 步采样、CFG 1.0 和 1.5 各评 50K。
 只有 300K 双档 FID 分别严格低于 30.86 和 9.73 才续训到 500K。
-[启动索引](../scripts/_run_times/2026_12_03/commands.md)（其中 8 组训练因卡到期中断，续训入口已统一收录于 [2026_12_06 启动索引](../scripts/_run_times/2026_12_06/commands.md)）
+[启动索引](../../scripts/_run_times/2026_12_03/commands.md)（其中 8 组训练因卡到期中断，续训入口已统一收录于 [2026_12_06 启动索引](../../scripts/_run_times/2026_12_06/commands.md)）
 
 ## 参考侧 null-class dropout（2026-11-25，方案 A）
 
-启动索引：[2026_11_25/commands.md](../scripts/_run_times/2026_11_25/commands.md)。
+启动索引：[2026_11_25/commands.md](../../scripts/_run_times/2026_11_25/commands.md)。
 同一档 CFG 下，500K no_ref_drop 相对 real-clean teacher + detach-base 的 FID / IS
 在 CFG 1.0 为 17.28 / 73.63 对 20.54 / 66.70，在 CFG 1.5 为 5.49 / 177.14
 对 5.15 / 178.38。这个跨 teacher 对照提示低 CFG 的收益没有转移到固定 CFG 1.5，
@@ -89,7 +89,7 @@ CFG 1.0 / 1.5 各评 50K；两档 FID 严格低于 30.86 / 9.73 才从自身 che
 
 ## 真实干净图 teacher 取消参考 dropout（2026-11-25）
 
-启动入口见 [2026_11_25/commands.md](../scripts/_run_times/2026_11_25/commands.md)。
+启动入口见 [2026_11_25/commands.md](../../scripts/_run_times/2026_11_25/commands.md)。
 在 KL detach-base、随机参考 dropout=0.5 下，real-clean teacher 的 300K FID
 为 26.81 / 7.60（CFG 1.0 / 1.5），低于 estimated teacher 的 27.39 / 7.77；
 real-clean 的 500K 为 20.54 / 5.15。此前 real-clean 对照的最大专家占比
@@ -112,7 +112,7 @@ real-clean 的 500K 为 20.54 / 5.15。此前 real-clean 对照的最大专家�
 
 ## 真实干净图 teacher 全零参考 dropout 扫描（2026-11-25）
 
-启动索引：[2026_11_25/commands.md](../scripts/_run_times/2026_11_25/commands.md)。
+启动索引：[2026_11_25/commands.md](../../scripts/_run_times/2026_11_25/commands.md)。
 在 real-clean no_ref_drop 上补齐 0.01、0.05、0.1、0.25 四档，和已有
 0.0 / 0.5 形成六点曲线，检验少量全零参考能否保住 CFG 1.0 的收益、
 改善 CFG 1.5 的表现，以及专家负载偏斜如何随概率变化。两种 teacher 在
@@ -139,7 +139,7 @@ real-clean 的 500K 为 20.54 / 5.15。此前 real-clean 对照的最大专家�
 
 ## 无参考 dropout 权重的 CFG 右侧补测（2026-11-24）
 
-启动索引：[2026_11_24/commands.md](../scripts/_run_times/2026_11_24/commands.md)。
+启动索引：[2026_11_24/commands.md](../../scripts/_run_times/2026_11_24/commands.md)。
 复用 no_ref_drop 的 300K EMA，沿用前一组 sweep 的 CFG 参考、seed=0、4 卡和
 250 步采样。只补 CFG 1.6、1.7、2.0，各档独立采样并评估 50K，保留
 FID / sFID / IS / Precision / Recall。
@@ -150,7 +150,7 @@ FID / sFID / IS / Precision / Recall。
 
 ## 参考 dropout 与 CFG 的相互作用（2026-11-23）
 
-启动索引：[2026_11_23/commands.md](../scripts/_run_times/2026_11_23/commands.md)。
+启动索引：[2026_11_23/commands.md](../../scripts/_run_times/2026_11_23/commands.md)。
 本批新增四个从零训练实验和两个 300K 同权重重评，单独使用新输出目录。
 
 **动机。** B_estimated_route_student_corr_router_kl_detach_base_no_ref_drop 在 300K、CFG 1.0 相对其 50% dropout
@@ -199,7 +199,7 @@ conditional-reference 是用户指定的诊断例外，只改变生成下一步�
 
 ## 当前步参考退化的训练对照（2026-11-15）
 
-启动索引：[`scripts/_run_times/2026_11_15/commands.md`](../scripts/_run_times/2026_11_15/commands.md)。
+启动索引：[`scripts/_run_times/2026_11_15/commands.md`](../../scripts/_run_times/2026_11_15/commands.md)。
 用户在另一台 A100 服务器启动；本地只准备实现、配置和模板脚本，不启动作业。
 本批优先准备需要重新训练的实验；已有 checkpoint 的交叉采样、首步置零评估等无需重训的分析留待之后。
 
@@ -232,7 +232,7 @@ history 首步无缓存，以零参考生成当前估计；refined 每步均以�
 
 ## 取消随机参考 dropout（2026-11-15，实验 2）
 
-启动入口移至 [2026-11-19 批次](../scripts/_run_times/2026_11_19/commands.md)，配置和输出目录沿用原定义。
+启动入口移至 [2026-11-19 批次](../../scripts/_run_times/2026_11_19/commands.md)，配置和输出目录沿用原定义。
 
 | 实验 | 直接对照 | 改动 | 要检验的问题 |
 |---|---|---|---|
@@ -255,7 +255,7 @@ KL 仍为 sg(s)+d，实际路由/FM 仍为 s+d，其他参数与直接对照一�
 
 ## 估计 teacher 的 KL 梯度分工（2026-11-15，实验 1）
 
-启动索引：[`scripts/_run_times/2026_11_15/commands.md`](../scripts/_run_times/2026_11_15/commands.md)。已生成实验定义，尚未启动。
+启动索引：[`scripts/_run_times/2026_11_15/commands.md`](../../scripts/_run_times/2026_11_15/commands.md)。已生成实验定义，尚未启动。
 
 | 实验 | 直接对照 | 唯一有效改动 | 要检验的问题 |
 |---|---|---|---|
@@ -278,7 +278,7 @@ CFG-fused 速度形成参考。teacher 与参考生成的计算量沿用 estimat
 
 ## 六个机制消融（2026-11-02，设计已确认并实现）
 
-启动索引：[`scripts/_run_times/2026_11_02/commands.md`](../scripts/_run_times/2026_11_02/commands.md)。
+启动索引：[`scripts/_run_times/2026_11_02/commands.md`](../../scripts/_run_times/2026_11_02/commands.md)。
 这六项是新增独立实验，复用已有父实验作为对照。定义生成不代表已启动训练。
 统一 B 模型、4 卡自动匹配、global batch 256、seed 0、lr 1e-4、workers 16；
 300K 先评估 CFG 1.0/1.5 各 50K 样本，FID 必须分别严格小于基线 30.86/9.73，
@@ -361,7 +361,7 @@ L/XL 首先复用当前已验证 B 版本的超参数，不采用尚未确定的
 这两项是已有对照，不据此自动新增重复训练。
 
 这 10 项已实现模型开关、L/XL 注册、独立配置与启动脚本；启动索引见
-[`scripts/_run_times/2026_10_31/commands.md`](../scripts/_run_times/2026_10_31/commands.md)。
+[`scripts/_run_times/2026_10_31/commands.md`](../../scripts/_run_times/2026_10_31/commands.md)。
 每项使用 4 卡自动匹配，从头训练到 300K，完成 CFG 1.0/1.5 各 50K 样本评估。
 其中八个 B 实验的 FID 必须分别严格低于 30.86/9.73，才续训到 500K；
 任一项持平或更差则在 300K 正常停止。B 门槛拒绝缺失、无效或多份歧义结果，

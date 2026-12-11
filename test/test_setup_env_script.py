@@ -618,7 +618,7 @@ exit 0
             "AGENTS.md",
             "CLAUDE.md",
             "README.md",
-            "doc/ProMoE-REPA.md",
+            "doc/guides/ProMoE-REPA.md",
             ".agents/skills/new-experiment/SKILL.md",
             ".agents/skills/check/SKILL.md",
             ".agents/skills/check-cc/SKILL.md",

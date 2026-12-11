@@ -219,4 +219,4 @@ python evaluation/run_eval.py /path/to/images --count 50000 --eval-device auto
   - 所有训练脚本和 `sample.py` 都支持 `--vae-path`；默认自动缓存至 `pretrained_ckpt/vae/<hf_repo>/`（如 `pretrained_ckpt/vae/stabilityai--sd-vae-ft-mse/`）。
   - 历史 REPA 脚本（`train_with_repa.py`、`train_with_MoS_repa.py`）额外支持 `--repa-enc-path`，默认缓存至 `pretrained_ckpt/encoder/<hub_name>/state_dict.pth`；注意历史 REPA 训练即使开了预编码 latent，仍需同时准备原始 ImageNet 图片（`PROMOE_DATA_PATH` / `config.py`）供教师编码器提取特征。
 - **手动建环境参考**：主线依赖见 `requirements.txt`，评估依赖见 `evaluation/requirements.txt`（仍建议优先用 `bash scripts/setup_env.sh`）。
-- **延伸文档**：完整研究背景、历史里程碑与规则见 `GEMINI.md`、`doc/design-todo.md` 和 `CLAUDE.md`。
+- **延伸文档**：完整研究背景、历史里程碑与规则见 `GEMINI.md`、`doc/roadmap/design-todo.md`、`doc/roadmap/todo.md` 和 `CLAUDE.md`（更多归档文档见 `doc/README.md`）。

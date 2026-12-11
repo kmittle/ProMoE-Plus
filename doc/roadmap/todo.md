@@ -1,6 +1,6 @@
 # ProMoE-Plus 待排消融与后续 TODO
 
-> 截至 2026-12-06（`repa` 分支）：`2026_12_06`（已合并原 `2026_12_04` 与 `2026_12_03` 续训，含 8 组新消融）已覆盖全部 P0 级问题，`P2-1` 训练日志监控盲区也已补齐。本文件记录尚未排期的 **2 项剩余 P1 消融**（均保持以当前最佳单变量基线逐项独立验证的原则）。
+> 截至 2026-12-06（`repa` 分支）：`2026_12_06`（已合并原 `2026_12_04` 与 `2026_12_03` 续训，含 8 组新消融）已覆盖全部 P0 级问题，`P2-1` 训练日志监控盲区也已补齐。本文件记录尚未排期的 **2 项剩余 P1 消融**（均保持以当前最佳单变量基线逐项独立验证的原则），并在文末归档早期 2026-08-05 启动队列。
 
 ---
 
@@ -30,3 +30,16 @@
 
 ### 备选单变量消融方案
 - 新增默认关闭开关（如 `corr_router_config.use_reference_layernorm: false`），开启时在 `reference_embed` 送入 `reference_proj` 前施加 `nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)`（无新参数、零推理负担，或对照可学习 `LayerNorm`），在 `2026_12_06` 胜出配置上做单变量验证，并作为重跑 L / XL 的候选稳定项。
+
+---
+
+## 3. 历史启动队列归档（2026-08-05，已失效）
+
+> 以下为早期 `expert_contra` 路线的历史命令队列快照，现行批次启动表统一维护于各日期目录 `scripts/_run_times/<YYYY_MM_DD>/commands.md`。
+
+| 实验描述 | git分支 | 启动命令 | 输出位置 |
+|---|---|---|---|
+| Slot 5.4 · GPU 6-7 · 在 12 个 routed experts 的参数正则中加入 shared expert | `repa` | `bash scripts/_run_times/2026_08_05/5.4-B_expert_contra_param_shared.sh` | `outputs/ProMoE_TC_B_expert_contra/004_ProMoE_B_expert_contra_param_shared/` |
+| Slot 6.1 · GPU 0-1 · 在参数正则中同时加入 shared 和 unconditional expert | `repa` | `bash scripts/_run_times/2026_08_05/6.1-B_expert_contra_param_shared_uncond.sh` | `outputs/ProMoE_TC_B_expert_contra/004_ProMoE_B_expert_contra_param_shared_uncond/` |
+| Slot 6.2 · GPU 2-3 · 将参数正则温度从 0.7 改为 0.07 | `repa` | `bash scripts/_run_times/2026_08_05/6.2-B_expert_contra_param_tau0p07.sh` | `outputs/ProMoE_TC_B_expert_contra/004_ProMoE_B_expert_contra_param_tau0p07/` |
+| Slot 6.3 · GPU 4-5 · 将参数正则温度从 0.7 改为 7 | `repa` | `bash scripts/_run_times/2026_08_05/6.3-B_expert_contra_param_tau7.sh` | `outputs/ProMoE_TC_B_expert_contra/004_ProMoE_B_expert_contra_param_tau7/` |

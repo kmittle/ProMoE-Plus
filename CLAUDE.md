@@ -418,7 +418,7 @@ or ambiguous metrics fail. PROMOE_RESUME rechecks the gate before any later
 phase. The eight B-scale October 31 arms use the same gate. L/XL always
 continue to 500K after valid 300K evaluation, without a FID performance gate.
 Definitions and gradient
-contracts are in `AGENTS.md` and `doc/design-todo.md`; launch table:
+contracts are in `AGENTS.md` and `doc/roadmap/design-todo.md`; launch table:
 `scripts/_run_times/2026_11_02/commands.md`.
 
 - `models_ProMoE_TC_clean_route_dual_teacher.py`: real/estimated clean teachers
@@ -497,7 +497,7 @@ contracts are in `AGENTS.md` and `doc/design-todo.md`; launch table:
   - **Every date dir carries a `commands.md` command table** (user rule, 2026-09-14). The file holds **only the table** — no title, intro paragraphs or notes. It has the header `| 实验描述 | git分支 | 启动命令 | 输出位置 |` and one row per `<desc>.sh` wrapper, ordered as in the date dir, for example `| <中文实验描述>（N 卡） | repa | bash scripts/_run_times/<date>/<desc>.sh | outputs/<model_name>/<custom_cfg_name>/ |`. Date dirs from before 2026-09-23 instead lead each row with `Slot X.Y · GPU a-b ·`, since their wrappers still carry slot names. Every cell is plain text with no quotes or backticks, so it can be copied directly. `scripts/_run_times/2026_09_14/commands.md` shows the row format; copy its table, not its intro paragraphs. Update the table whenever a wrapper in that dir is added, renamed or removed. This is separate from the `/command-table` skill's `commands.csv`.
 
 ## Experiment Discipline & Provenance Gates
-The project enforces a scientific protocol in code, not just in docs. `doc/design-todo.md`
+The project enforces a scientific protocol in code, not just in docs. `doc/roadmap/design-todo.md`
 is the live roadmap and states the current rules; the mechanisms below implement them.
 
 **The B-scale baseline is fixed (user rule, 2026-09-21).** B-scale comparisons use one ProMoE-TC B
@@ -638,7 +638,7 @@ If the ablation is controlled by an existing config flag (e.g., `router_norm_typ
 - `cfg.data_path` in `config.py` is the ImageNet train directory. It defaults to the shared `/lustre01/yujie/dataset/imagenet/train` (where `prepare_imagenet.sh` materialises the data) and is overridable via the `PROMOE_DATA_PATH` env var; train.py has no `--data-path` CLI flag. This absolute default is `train`-once-safe — none of `/lustre01`, `yujie`, `dataset`, `imagenet` contains the substring 'train', only the `train/` dir does — which train.py's `str.replace('train', ...)` latent derivation requires (keep any override the same way). See "Dataset auto-preparation".
 - Multi-GPU sampling produces different random sequences than single-GPU (different class label ordering).
 - REPA training requires raw images (not just pre-computed latents) since the teacher encoder operates on pixel space. The dataset returns `(path, label, latent, raw_image)` when `load_raw_image=True`.
-- Offline/air-gapped training: all training scripts and `sample.py` accept `--vae-path`; `train_with_repa.py` and `train_with_MoS_repa.py` also accept `--repa-enc-path`. See `doc/ProMoE-REPA.md` for details.
+- Offline/air-gapped training: all training scripts and `sample.py` accept `--vae-path`; `train_with_repa.py` and `train_with_MoS_repa.py` also accept `--repa-enc-path`. See `doc/guides/ProMoE-REPA.md` for details.
 - `preprocess/image_paths_cache.txt` caches the dataset file list (shared by `train.py` and `preprocess_vae.py`); delete and rebuild it after switching datasets or reorganizing files. `prepare_imagenet.py` rebuilds it deterministically (sorted, atomic) so DDP ranks don't race to regenerate it.
 - When `use_pre_latents=True`, the latent directory must be a sibling of `train/` named `sd-vae-ft-mse_Latents_256img_npz` — the code derives latent paths by replacing `train` in image paths.
 - `model.py` at the repo root is an unrelated reference file (not imported anywhere in the project). Ignore it when navigating the codebase — the project's models live in `models/`.
@@ -660,7 +660,7 @@ If the ablation is controlled by an existing config flag (e.g., `router_norm_typ
 ## Companion Documentation
 
 **Current experiment decisions (2026-10-31):** see the maintained confirmed list
-at the start of `doc/design-todo.md`. The anchor is the complete
+at the start of `doc/roadmap/design-todo.md`. The anchor is the complete
 `B_clean_route_student_ratio0_corr_router_cfg_ref` method. L/XL scale-up first
 uses its current B hyperparameters with no delay/warmup. Distillation delay
 (100K), warmup (to 200K), and KL coefficient ablations all belong to the
@@ -699,15 +699,16 @@ remain in the DDP graph with zero weight gradients; reference masking includes
 positional information. L/XL use `ProMoE_TC_L_clean_route_corr_router` and
 `ProMoE_TC_XL_clean_route_corr_router`, with diagnostics through the 14th MoE block.
 
-- `doc/ProMoE-REPA.md` — Detailed guide for all REPA variant workflows, configuration reference, and FAQ.
+- `doc/README.md` — Categorized index of `doc/` (`guides/`, `roadmap/`, `analysis/`, `templates/`, `archive/`).
+- `doc/guides/ProMoE-REPA.md` — GPU-server runbook (env setup, resume, acceleration, troubleshooting) and legacy REPA quick reference.
 - `AGENTS.md` — Full project structure reference, output layout, testing guidelines, and commit conventions.
 - `analyses/README.md` — Overview of analysis entrypoints; per-script usage in `analyses/<basename>.md` files.
 - `plans/` — Implementation plans for Cross-Attention variants (`plan_01` through `plan_08`), covering both standard REPA and MoS cross-alignment designs.
-- `doc/implementation-plan.md` — Draft plan (Chinese) for a future "attention-weighted same-expert same-image alignment" experiment family. Not yet implemented; reference for forthcoming work, not current code.
-- `doc/design-todo.md` — **The live MoE-mainline roadmap (Chinese).** Per-improvement-group status (implemented / verified / pushed / abandoned), the decision logs, and the 300K dual-CFG gate ordering rule. Read this first to learn what the current priority is; keep it updated when an arm's status changes.
-- `doc/todo.md` — Short-lived launch queue rendered as a command table (slot · GPUs · branch · command · output dir).
-- `doc/load-balance-design.md`, `doc/contrastive-label-smoothing.md`, `doc/shared-expert-augmentation-plan.md` — Design notes behind the lbcontra / lossfree, lsreg, and dagfuse_shared families.
-- `doc/output-table-template.md`, `command-tables/command-table-template.csv` — Templates for result tables and for the `/command-table` CSV output.
+- `doc/archive/implementation-plan.md` — Archived draft plan (Chinese) for a future "attention-weighted same-expert same-image alignment" experiment family. Not yet implemented; reference only, not current code.
+- `doc/roadmap/design-todo.md` — **The live MoE-mainline roadmap (Chinese).** Per-improvement-group status (implemented / verified / pushed / abandoned), the decision logs, and the 300K dual-CFG gate ordering rule. Read this first to learn what the current priority is; keep it updated when an arm's status changes.
+- `doc/roadmap/todo.md` — Pending P1 ablation TODOs (merged from the former root-level and doc-level todo files, with the 2026-08-05 launch queue archived at the bottom).
+- `doc/archive/load-balance-design.md`, `doc/archive/contrastive-label-smoothing.md`, `doc/archive/shared-expert-augmentation-plan.md` — Archived design notes behind the lbcontra / lossfree, lsreg, and dagfuse_shared families.
+- `doc/templates/output-table-template.md`, `command-tables/command-table-template.csv` — Templates for result tables and for the `/command-table` CSV output.
 - `research_on_expert_learning_signal_balance/README.md` — Why the learning-credit-redistribution line was deleted (its only experiments were checkpoint continuations), what a clean revival must satisfy, and why `git_provenance.py` must stay put.
 - `logs/README.md` — The `logs/` logging convention (Chinese).
 - `collapse_smoking_test/crash_diagnosis_report.md` — The cross-alignment crash investigation behind the stability constraints above.
