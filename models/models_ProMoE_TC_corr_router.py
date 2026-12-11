@@ -118,17 +118,98 @@ routes, predicts and updates the conference weights exactly as
 ``ProMoE_TC_B``'s does; from then on the corrector learns.
 """
 
+import contextlib
+from dataclasses import dataclass
 import math
 from numbers import Real
+import threading
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import PatchEmbed
 
-from .models_ProMoE_TC import AddAuxiliaryLoss, _moe_runtime_state, build_label_partition
+from .models_ProMoE_TC import (
+    AddAuxiliaryLoss,
+    _dit_partition_map,
+    _moe_runtime_state,
+    _select_all_batch,
+    _select_batch,
+    _tensor_version,
+    build_all_cond_label_partition,
+    build_contiguous_split_label_partition,
+    build_label_partition,
+    build_label_partition_from_tensors,
+)
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
+from .moe_grouped_gemm import grouped_moe_nograd_weight_cache
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
+
+try:
+    from torch.utils._python_dispatch import _get_current_dispatch_mode
+except Exception:  # pragma: no cover
+    _get_current_dispatch_mode = None
+
+_ARE_FUNCTORCH_TRANSFORMS_ACTIVE = getattr(torch._C, "_are_functorch_transforms_active", None)
+_IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
+_IS_TORCH_FUNCTION_MODE_ENABLED = getattr(torch._C, "_is_torch_function_mode_enabled", None)
+
+_SKIP_INTERVAL_CACHE_LOCK = threading.Lock()
+_SKIP_INTERVAL_CACHE: dict[tuple[tuple[int, ...], torch.device], torch.Tensor] = {}
+
+
+def _get_skip_interval_gaps(
+    skip_intervals: tuple[int, ...],
+    device: torch.device,
+    *,
+    allow_cache: bool = True,
+) -> torch.Tensor:
+    # Short-circuit compiler/JIT checks before runtime mode probes so
+    # torch.compile(fullgraph=True), torch.export, and torch.jit.trace stay graph-break-free.
+    if (
+        not allow_cache
+        or device.type == "meta"
+        or (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+        or torch.jit.is_tracing()
+        or (_get_current_dispatch_mode is not None and _get_current_dispatch_mode() is not None)
+        or (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and bool(_IS_TORCH_FUNCTION_MODE_ENABLED()))
+        or (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and bool(_ARE_FUNCTORCH_TRANSFORMS_ACTIVE()))
+    ):
+        return torch.tensor(skip_intervals, dtype=torch.float32, device=device) / NUM_TRAIN_TIMESTEPS
+    cache_key = (skip_intervals, device)
+    with _SKIP_INTERVAL_CACHE_LOCK:
+        gaps = _SKIP_INTERVAL_CACHE.get(cache_key)
+    if gaps is None:
+        with torch.inference_mode(False), torch.no_grad():
+            gaps = torch.tensor(skip_intervals, dtype=torch.float32, device=device) / NUM_TRAIN_TIMESTEPS
+        is_plain_tensor = (
+            type(gaps) is torch.Tensor
+            and not (_IS_FUNCTIONAL_TENSOR is not None and bool(_IS_FUNCTIONAL_TENSOR(gaps)))
+        )
+        if is_plain_tensor:
+            if device.type == "cuda":
+                # One-time sync on cold CUDA publication so other streams
+                # never observe an in-flight skip-interval tensor.
+                torch.cuda.current_stream(device).synchronize()
+            with _SKIP_INTERVAL_CACHE_LOCK:
+                gaps = _SKIP_INTERVAL_CACHE.setdefault(cache_key, gaps)
+    return gaps
+
+
+@dataclass(frozen=True)
+class _ReferenceStepPlan:
+    student_partition: object
+    routed: torch.Tensor
+    use_reference: torch.Tensor
+    previous_sigmas: torch.Tensor
+    null_reference: torch.Tensor | None
+    routed_ids: tuple[int, ...]
+    estimate_ids: tuple[int, ...]
+    dropped_local_ids: tuple[int, ...]
+    estimate_idx: torch.Tensor
+    dropped_local_idx: torch.Tensor
+    ref_cond_local_idx: torch.Tensor
+    null_ref_idx: torch.Tensor
 
 
 CORR_ROUTER_CONFIG_KEYS = ("hidden_dim", "skip_intervals", "no_reference_prob")
@@ -190,7 +271,11 @@ def draw_reference_plan(sigma, labels, skip_intervals, no_reference_prob, genera
     gap_index = torch.randint(
         len(skip_intervals), (batch,), generator=generator, device=generator.device
     ).to(device)
-    gaps = torch.tensor(skip_intervals, dtype=torch.float32, device=device)[gap_index] / NUM_TRAIN_TIMESTEPS
+    gaps = _get_skip_interval_gaps(
+        tuple(skip_intervals),
+        device,
+        allow_cache=(type(gap_index) is torch.Tensor),
+    )[gap_index]
     use_reference = (labels != UNCOND_LABEL) & (coin >= no_reference_prob)
     return use_reference, (sigma + gaps).clamp(max=1.0)
 
@@ -995,8 +1080,46 @@ class DiT(nn.Module):
             "sample_sigma": sample_sigma,
         }
 
+    @contextlib.contextmanager
+    def _use_label_partition(self, partition):
+        mapping = _dit_partition_map()
+        prev = mapping.get(self)
+        if partition is None:
+            mapping.pop(self, None)
+        else:
+            mapping[self] = partition
+        try:
+            yield
+        finally:
+            if prev is None:
+                mapping.pop(self, None)
+            else:
+                mapping[self] = prev
+
+    def _active_label_partition(self):
+        return _dit_partition_map().get(self)
+
+    def _resolve_label_partition(self, labels, batch_size, prefix_limit, explicit_partition=None):
+        for candidate in (explicit_partition, self._active_label_partition()):
+            if (
+                candidate is not None
+                and candidate.labels is labels
+                and candidate.labels_version is not None
+                and candidate.labels_version == _tensor_version(labels)
+                and candidate.batch_size == batch_size
+                and candidate.uncond_label == UNCOND_LABEL
+                and candidate.prefix_limit == prefix_limit
+            ):
+                return candidate
+        return build_label_partition(
+            labels,
+            uncond_label=UNCOND_LABEL,
+            prefix_limit=prefix_limit,
+            expected_batch_size=batch_size,
+        )
+
     def _run(self, x, timestep, y, labels, reference=None, record=False, final_layer=True,
-             *, output_batch_limit=None, corrector_batch_limit=None):
+             *, output_batch_limit=None, corrector_batch_limit=None, label_partition=None):
         """The conference forward after the label embedding.
 
         ``reference`` = (x0_hat, sigma_ref, has_reference, sample_sigma) feeds
@@ -1040,11 +1163,11 @@ class DiT(nn.Module):
             else output_batch_limit
         )
         partition = (
-            build_label_partition(
+            self._resolve_label_partition(
                 labels,
-                uncond_label=UNCOND_LABEL,
-                prefix_limit=partition_prefix_limit,
-                expected_batch_size=batch_size,
+                batch_size,
+                partition_prefix_limit,
+                explicit_partition=label_partition,
             )
             if blocks
             else None
@@ -1105,11 +1228,12 @@ class DiT(nn.Module):
         return x
 
     def _training_reference(self, x, timestep, sigma, y, labels, generator, *, z=None, noise=None,
-                            record_diagnostics=True):
+                            record_diagnostics=True, plan=None, validate_timestep_sigma=True):
         """The reference of every image of a training batch (see the module docstring)."""
         reference, _ = self._training_reference_with_estimate(
             x, timestep, sigma, y, labels, generator, z=z, noise=noise,
-            record_diagnostics=record_diagnostics,
+            record_diagnostics=record_diagnostics, plan=plan,
+            validate_timestep_sigma=validate_timestep_sigma,
         )
         return reference
 
@@ -1118,56 +1242,22 @@ class DiT(nn.Module):
             return self._velocity(self._run(x, timestep, y, labels, self._no_reference(x)), x)
         return self._velocity(self._run(x, timestep, y, labels, None), x)
 
-    @torch.no_grad()
-    def _estimate_with_null_references(self, x, timestep, sigma, reference_sigma, y, labels,
-                                       dropped, *, z, noise, estimate_all, endpoint_velocity_fn=None):
-        """Keep the previous latent conditional; replace labels only in the endpoint estimate."""
-        previous = _previous_reference_latent(
-            self._reference_velocity, x, timestep, sigma, reference_sigma, y, labels,
-            previous_state_mode=self.previous_state_mode, z=z, noise=noise,
-        )
-        reference_t = reference_sigma * NUM_TRAIN_TIMESTEPS
-        null_y, null_labels = self.y_embedder(torch.full_like(labels[dropped], UNCOND_LABEL), False)
-        shape = (-1,) + (1,) * (x.dim() - 1)
-        if not estimate_all:
-            # y and labels are indexed copies, leaving the formal student's input intact.
-            y[dropped] = null_y
-            labels[dropped] = null_labels
-            final_velocity = self._reference_velocity if endpoint_velocity_fn is None else endpoint_velocity_fn
-            velocity = final_velocity(previous, reference_t, y, labels)
-            return previous - reference_sigma.view(shape) * velocity, None
+    def _uses_multi_nograd_passes(self) -> bool:
+        """True when training runs >=2 no-grad auxiliary passes that can reuse packed weights."""
+        if self.reference_mode in ("current_history", "current_refined"):
+            return True
+        return self.reference_mode == "previous" and self.previous_state_mode == "model_velocity"
 
-        # The teacher needs every conditional estimate. Append the null copies
-        # of the same previous points to estimate both sets in a single call.
-        null_previous = previous[dropped]
-        velocity = self._reference_velocity(
-            torch.cat((previous, null_previous)), torch.cat((reference_t, reference_t[dropped])),
-            torch.cat((y, null_y)), torch.cat((labels, null_labels)),
-        )
-        cond_velocity, null_velocity = velocity.split((previous.shape[0], null_previous.shape[0]))
-        return (
-            previous - reference_sigma.view(shape) * cond_velocity,
-            null_previous - reference_sigma[dropped].view(shape) * null_velocity,
-        )
-
-    def _training_reference_with_estimate(self, x, timestep, sigma, y, labels, generator,
-                                         *, z=None, noise=None, estimate_all=False,
-                                         final_reference_run=None, record_diagnostics=True):
-        """Return (student reference, unmasked estimate).
-
-        With estimate_all, every conditional image gets a meaningful teacher
-        estimate. The dropout draw replaces only the student's reference.
-        Absent references (including the optional t=1000 rule) have sigma_ref=1.
-        When ``final_reference_run`` is provided (and ``estimate_all`` is False),
-        it replaces the single final auxiliary ``self._run(...)`` call so a
-        caller with independent teacher inputs (e.g. clean teacher at t=0) can
-        batch them into that pass.
-        """
-        if final_reference_run is not None and estimate_all:
-            raise ValueError("final_reference_run is not supported when estimate_all=True")
+    def _plan_training_reference(self, x, timestep, sigma, labels, generator, *,
+                                 z=None, noise=None, estimate_all=False,
+                                 validate_timestep_sigma=True):
         batch = x.shape[0]
         device = x.device
-        if not torch.allclose(timestep.float(), sigma * NUM_TRAIN_TIMESTEPS, rtol=1e-4, atol=1e-3):
+        if not isinstance(validate_timestep_sigma, bool):
+            raise ValueError("validate_timestep_sigma must be a boolean")
+        if validate_timestep_sigma and not torch.allclose(
+            timestep.float(), sigma * NUM_TRAIN_TIMESTEPS, rtol=1e-4, atol=1e-3
+        ):
             raise ValueError(f"corr_router assumes timestep = {NUM_TRAIN_TIMESTEPS} * sigma")
         if self.previous_state_mode == "same_noise":
             for name, value in (("clean latent", z), ("noise", noise)):
@@ -1191,50 +1281,360 @@ class DiT(nn.Module):
             use_reference = use_reference | null_reference
         if self.reference_mode in ("current", "current_refined"):
             previous_sigmas = sigma
-
-        reference_x0 = torch.zeros_like(x)
-        reference_sigma = torch.ones(batch, device=device)
         # Keep every conditional previous point in the null ablation. The
         # optional endpoint mask applies to the student reference, not the roll-back.
         estimate_mask = routed if estimate_all or null_reference is not None else use_reference
+
+        # Pack all image-level boolean flags into one tiny D2H transfer (2*B or 3*B bools)
+        # and upload all needed index tensors in at most one packed H2D copy BEFORE fwd1,
+        # so zero D2H or blocking H2D transfers occur between fwd1/fwd2/fwd3/fwd4.
+        if null_reference is None:
+            routed_flags, estimate_flags = torch.stack(
+                (routed.reshape(-1), estimate_mask.reshape(-1)), dim=0
+            ).tolist()
+            null_flags = None
+        else:
+            routed_flags, estimate_flags, null_flags = torch.stack(
+                (routed.reshape(-1), estimate_mask.reshape(-1), null_reference.reshape(-1)),
+                dim=0,
+            ).tolist()
+
+        routed_ids = tuple(idx for idx, flag in enumerate(routed_flags) if flag)
+        uncond_ids = tuple(idx for idx, flag in enumerate(routed_flags) if not flag)
+        estimate_ids = tuple(idx for idx, flag in enumerate(estimate_flags) if flag)
+        n_est = len(estimate_ids)
+        if null_flags is None:
+            null_ref_ids = ()
+            dropped_local_ids = ()
+            ref_cond_local_ids = ()
+        else:
+            null_ref_ids = tuple(idx for idx, flag in enumerate(null_flags) if flag)
+            dropped_local_ids = tuple(
+                pos for pos, batch_idx in enumerate(estimate_ids) if null_flags[batch_idx]
+            )
+            if dropped_local_ids:
+                dropped_set = set(dropped_local_ids)
+                ref_cond_local_ids = tuple(pos for pos in range(n_est) if pos not in dropped_set)
+            else:
+                ref_cond_local_ids = ()
+
+        # Build all non-trivial index lists in ONE packed H2D tensor before fwd1 launches.
+        packed_host: list[int] = []
+        slices: dict[str, tuple[int, int]] = {}
+
+        def _stage(name: str, items: tuple[int, ...]) -> None:
+            start = len(packed_host)
+            packed_host.extend(items)
+            slices[name] = (start, len(packed_host))
+
+        student_all_cond = len(uncond_ids) == 0
+        student_has_cond = len(routed_ids) > 0
+        student_has_uncond = len(uncond_ids) > 0
+        if student_has_cond and student_has_uncond:
+            _stage("routed", routed_ids)
+            _stage("uncond", uncond_ids)
+        if estimate_ids and estimate_ids != routed_ids and n_est != batch:
+            _stage("estimate", estimate_ids)
+        if dropped_local_ids:
+            n_drop = len(dropped_local_ids)
+            if n_drop != n_est:
+                _stage("dropped_local", dropped_local_ids)
+                _stage("ref_cond_local", ref_cond_local_ids)
+            if len(null_ref_ids) != batch and null_ref_ids != routed_ids:
+                _stage("null_ref", null_ref_ids)
+
+        packed_dev = (
+            torch.tensor(packed_host, device=device, dtype=torch.long)
+            if packed_host
+            else None
+        )
+        empty_idx = torch.empty(0, device=device, dtype=torch.long)
+
+        def _take(name: str) -> torch.Tensor:
+            start, end = slices[name]
+            return packed_dev[start:end]
+
+        if student_all_cond:
+            routed_idx = torch.arange(batch, device=device, dtype=torch.long)
+            uncond_idx = empty_idx
+        elif not student_has_cond:
+            routed_idx = empty_idx
+            uncond_idx = torch.arange(batch, device=device, dtype=torch.long)
+        else:
+            routed_idx = _take("routed")
+            uncond_idx = _take("uncond")
+
+        student_partition = build_label_partition_from_tensors(
+            labels,
+            cond_image_idx=routed_idx,
+            uncond_image_idx=uncond_idx,
+            all_cond=student_all_cond,
+            has_cond=student_has_cond,
+            has_uncond=student_has_uncond,
+            uncond_label=UNCOND_LABEL,
+            expected_batch_size=batch,
+        )
+
+        if not estimate_ids:
+            estimate_idx = empty_idx
+        elif estimate_ids == routed_ids:
+            estimate_idx = routed_idx
+        elif n_est == batch:
+            estimate_idx = torch.arange(batch, device=device, dtype=torch.long)
+        else:
+            estimate_idx = _take("estimate")
+
+        if not dropped_local_ids:
+            dropped_local_idx = empty_idx
+            ref_cond_local_idx = empty_idx
+            null_ref_idx = empty_idx
+        else:
+            if len(dropped_local_ids) == n_est:
+                dropped_local_idx = torch.arange(n_est, device=device, dtype=torch.long)
+                ref_cond_local_idx = empty_idx
+            else:
+                dropped_local_idx = _take("dropped_local")
+                ref_cond_local_idx = _take("ref_cond_local")
+            if len(null_ref_ids) == batch:
+                null_ref_idx = torch.arange(batch, device=device, dtype=torch.long)
+            elif null_ref_ids == routed_ids:
+                null_ref_idx = routed_idx
+            else:
+                null_ref_idx = _take("null_ref")
+
+        return _ReferenceStepPlan(
+            student_partition=student_partition,
+            routed=routed,
+            use_reference=use_reference,
+            previous_sigmas=previous_sigmas,
+            null_reference=null_reference,
+            routed_ids=routed_ids,
+            estimate_ids=estimate_ids,
+            dropped_local_ids=dropped_local_ids,
+            estimate_idx=estimate_idx,
+            dropped_local_idx=dropped_local_idx,
+            ref_cond_local_idx=ref_cond_local_idx,
+            null_ref_idx=null_ref_idx,
+        )
+
+    @torch.no_grad()
+    def _estimate_with_null_references(self, x, timestep, sigma, reference_sigma, y, labels,
+                                       dropped, *, z, noise, estimate_all, endpoint_velocity_fn=None,
+                                       dropped_idx=None, ref_cond_local_idx=None):
+        """Keep the previous latent conditional; replace labels only in the endpoint estimate."""
+        n_est = int(x.shape[0])
+        labels_ver_before_fwd1 = _tensor_version(labels)
+        fwd1_partition = build_all_cond_label_partition(
+            labels, uncond_label=UNCOND_LABEL, expected_batch_size=n_est
+        )
+        with self._use_label_partition(fwd1_partition):
+            previous = _previous_reference_latent(
+                self._reference_velocity, x, timestep, sigma, reference_sigma, y, labels,
+                previous_state_mode=self.previous_state_mode, z=z, noise=noise,
+            )
+        labels_mutated_in_fwd1 = (
+            labels_ver_before_fwd1 is None
+            or _tensor_version(labels) != labels_ver_before_fwd1
+        )
+        reference_t = reference_sigma * NUM_TRAIN_TIMESTEPS
+        if dropped_idx is None:
+            dropped_flags = dropped.reshape(-1).tolist()
+            dropped_local_ids = tuple(idx for idx, flag in enumerate(dropped_flags) if flag)
+            ref_cond_ids = tuple(idx for idx, flag in enumerate(dropped_flags) if not flag)
+            n_drop = len(dropped_local_ids)
+            if n_drop == n_est:
+                dropped_idx = torch.arange(n_est, device=x.device, dtype=torch.long)
+                ref_cond_local_idx = dropped_idx.new_empty(0)
+            elif n_drop == 0:
+                dropped_idx = torch.empty(0, device=x.device, dtype=torch.long)
+                ref_cond_local_idx = torch.arange(n_est, device=x.device, dtype=torch.long)
+            else:
+                packed = torch.tensor(dropped_local_ids + ref_cond_ids, device=x.device, dtype=torch.long)
+                dropped_idx = packed[:n_drop]
+                ref_cond_local_idx = packed[n_drop:]
+        else:
+            n_drop = int(dropped_idx.numel())
+            if ref_cond_local_idx is None:
+                if n_drop == n_est:
+                    ref_cond_local_idx = dropped_idx.new_empty(0)
+                elif n_drop == 0:
+                    ref_cond_local_idx = torch.arange(n_est, device=x.device, dtype=torch.long)
+                else:
+                    dropped_flags = dropped.reshape(-1).tolist()
+                    ref_cond_ids = tuple(idx for idx, flag in enumerate(dropped_flags) if not flag)
+                    ref_cond_local_idx = torch.tensor(ref_cond_ids, device=x.device, dtype=torch.long)
+        null_input = torch.full((n_drop,), UNCOND_LABEL, device=labels.device, dtype=labels.dtype)
+        null_input_ver = _tensor_version(null_input)
+        null_y, null_labels = self.y_embedder(null_input, False)
+        null_labels_unchanged = (
+            null_labels is null_input
+            and null_input_ver is not None
+            and _tensor_version(null_labels) == null_input_ver
+        )
+        partition_valid = (not labels_mutated_in_fwd1) and null_labels_unchanged
+        shape = (-1,) + (1,) * (x.dim() - 1)
+        if not estimate_all:
+            # y and labels are indexed copies, leaving the formal student's input intact.
+            y[dropped_idx] = null_y
+            labels[dropped_idx] = null_labels
+            if not partition_valid:
+                ref_partition = None
+            else:
+                n_ref_cond = int(ref_cond_local_idx.numel())
+                ref_partition = build_label_partition_from_tensors(
+                    labels,
+                    cond_image_idx=ref_cond_local_idx,
+                    uncond_image_idx=dropped_idx,
+                    all_cond=(n_drop == 0),
+                    has_cond=(n_ref_cond > 0),
+                    has_uncond=(n_drop > 0),
+                    uncond_label=UNCOND_LABEL,
+                    expected_batch_size=n_est,
+                )
+            final_velocity = self._reference_velocity if endpoint_velocity_fn is None else endpoint_velocity_fn
+            with self._use_label_partition(ref_partition):
+                velocity = final_velocity(previous, reference_t, y, labels)
+            return previous - reference_sigma.view(shape) * velocity, None
+
+        # The teacher needs every conditional estimate. Append the null copies
+        # of the same previous points to estimate both sets in a single call.
+        null_previous = (
+            _select_all_batch(previous, dropped_idx, expected_batch_size=n_est)
+            if n_drop == n_est
+            else _select_batch(previous, dropped_idx, expected_batch_size=n_est)
+        )
+        null_ref_t = (
+            _select_all_batch(reference_t, dropped_idx, expected_batch_size=n_est)
+            if n_drop == n_est
+            else _select_batch(reference_t, dropped_idx, expected_batch_size=n_est)
+        )
+        null_ref_sigma = (
+            _select_all_batch(reference_sigma, dropped_idx, expected_batch_size=n_est)
+            if n_drop == n_est
+            else _select_batch(reference_sigma, dropped_idx, expected_batch_size=n_est)
+        )
+        cat_labels = torch.cat((labels, null_labels))
+        fwd2_partition = (
+            None
+            if not partition_valid
+            else build_contiguous_split_label_partition(
+                cat_labels,
+                cond_count=n_est,
+                uncond_count=n_drop,
+                uncond_label=UNCOND_LABEL,
+                expected_batch_size=n_est + n_drop,
+            )
+        )
+        with self._use_label_partition(fwd2_partition):
+            velocity = self._reference_velocity(
+                torch.cat((previous, null_previous)), torch.cat((reference_t, null_ref_t)),
+                torch.cat((y, null_y)), cat_labels,
+            )
+        cond_velocity, null_velocity = velocity.split((previous.shape[0], null_previous.shape[0]))
+        return (
+            previous - reference_sigma.view(shape) * cond_velocity,
+            null_previous - null_ref_sigma.view(shape) * null_velocity,
+        )
+
+    def _training_reference_with_estimate(self, x, timestep, sigma, y, labels, generator,
+                                         *, z=None, noise=None, estimate_all=False,
+                                         final_reference_run=None, record_diagnostics=True,
+                                         plan=None, validate_timestep_sigma=True):
+        """Return (student reference, unmasked estimate).
+
+        With estimate_all, every conditional image gets a meaningful teacher
+        estimate. The dropout draw replaces only the student's reference.
+        Absent references (including the optional t=1000 rule) have sigma_ref=1.
+        When ``final_reference_run`` is provided (and ``estimate_all`` is False),
+        it replaces the single final auxiliary ``self._run(...)`` call so a
+        caller with independent teacher inputs (e.g. clean teacher at t=0) can
+        batch them into that pass.
+        """
+        if final_reference_run is not None and estimate_all:
+            raise ValueError("final_reference_run is not supported when estimate_all=True")
+        batch = x.shape[0]
+        device = x.device
+        if plan is None:
+            plan = self._plan_training_reference(
+                x, timestep, sigma, labels, generator,
+                z=z, noise=noise, estimate_all=estimate_all,
+                validate_timestep_sigma=validate_timestep_sigma,
+            )
+        routed = plan.routed
+        use_reference = plan.use_reference
+        previous_sigmas = plan.previous_sigmas
+        null_reference = plan.null_reference
+
+        reference_x0 = torch.zeros_like(x)
+        reference_sigma = torch.ones(batch, device=device)
         null_estimate = None
-        if bool(estimate_mask.any()):
-            index = torch.where(estimate_mask)[0]
-            current_sigma = sigma[index]
-            dropped = None if null_reference is None else null_reference[index]
-            inputs = (x[index], timestep[index], current_sigma, previous_sigmas[index], y[index], labels[index])
-            original = {"z": None if z is None else z[index], "noise": None if noise is None else noise[index]}
+        if plan.estimate_ids:
+            n_est = len(plan.estimate_ids)
+            index = plan.estimate_idx
+            x_est = _select_batch(x, index, expected_batch_size=batch)
+            t_est = _select_batch(timestep, index, expected_batch_size=batch)
+            current_sigma = _select_batch(sigma, index, expected_batch_size=batch)
+            prev_sigmas_est = _select_batch(previous_sigmas, index, expected_batch_size=batch)
+            y_est = _select_batch(y.detach(), index, expected_batch_size=batch)
+            labels_est = _select_batch(labels, index, expected_batch_size=batch)
+            dropped = None if null_reference is None else _select_batch(null_reference, index, expected_batch_size=batch)
+            inputs = (x_est, t_est, current_sigma, prev_sigmas_est, y_est, labels_est)
+            original = {
+                "z": None if z is None else _select_batch(z, index, expected_batch_size=batch),
+                "noise": None if noise is None else _select_batch(noise, index, expected_batch_size=batch),
+            }
             is_refinement = self.reference_mode in ("current_history", "current_refined")
             endpoint_velocity_fn = None
             if final_reference_run is not None and not is_refinement:
                 def endpoint_velocity_fn(ref_x, ref_t, ref_y, ref_labels):
                     ref_arg = self._no_reference(ref_x) if self.reference_velocity_use_corrector else None
                     return self._velocity(final_reference_run(ref_x, ref_t, ref_y, ref_labels, ref_arg), ref_x)
-            if dropped is not None and bool(dropped.any()):
+            if plan.dropped_local_ids:
                 estimate, null_estimate = self._estimate_with_null_references(
                     *inputs, dropped=dropped, estimate_all=estimate_all,
-                    endpoint_velocity_fn=endpoint_velocity_fn, **original,
+                    endpoint_velocity_fn=endpoint_velocity_fn,
+                    dropped_idx=plan.dropped_local_idx,
+                    ref_cond_local_idx=plan.ref_cond_local_idx, **original,
                 )
             else:
                 seed_mode = "current" if self.reference_mode in ("current", "current_refined") else "previous"
-                estimate = estimate_clean_latent(
-                    self._reference_velocity, *inputs, reference_mode=seed_mode,
-                    previous_state_mode=self.previous_state_mode,
-                    endpoint_velocity_fn=endpoint_velocity_fn, **original,
+                est_partition = build_all_cond_label_partition(
+                    labels_est, uncond_label=UNCOND_LABEL, expected_batch_size=n_est
                 )
+                with self._use_label_partition(est_partition):
+                    estimate = estimate_clean_latent(
+                        self._reference_velocity, *inputs, reference_mode=seed_mode,
+                        previous_state_mode=self.previous_state_mode,
+                        endpoint_velocity_fn=endpoint_velocity_fn, **original,
+                    )
             if is_refinement:
                 # Refine at the unchanged current input, with either a simulated
                 # past reference or the first current-point estimate as seed.
                 with torch.no_grad():
-                    current = x[index]
+                    current = _select_batch(x, index, expected_batch_size=batch)
+                    t_ref = _select_batch(timestep, index, expected_batch_size=batch)
+                    y_ref = _select_batch(y.detach(), index, expected_batch_size=batch)
+                    labels_ref = _select_batch(labels, index, expected_batch_size=batch)
+                    prev_sigmas_ref = _select_batch(previous_sigmas, index, expected_batch_size=batch)
                     seed = (
-                        estimate.to(x.dtype), previous_sigmas[index],
-                        torch.ones(index.numel(), dtype=torch.bool, device=device), current_sigma,
+                        estimate.to(x.dtype), prev_sigmas_ref,
+                        torch.ones(n_est, dtype=torch.bool, device=device), current_sigma,
                     )
                     run_fn = self._run if final_reference_run is None else final_reference_run
-                    velocity = self._velocity(
-                        run_fn(current, timestep[index], y[index], labels[index], seed), current
+                    refine_partition = (
+                        build_all_cond_label_partition(
+                            labels_ref, uncond_label=UNCOND_LABEL, expected_batch_size=n_est
+                        )
+                        if (
+                            plan.student_partition.labels_version is not None
+                            and _tensor_version(labels) == plan.student_partition.labels_version
+                        )
+                        else None
                     )
+                    with self._use_label_partition(refine_partition):
+                        velocity = self._velocity(
+                            run_fn(current, t_ref, y_ref, labels_ref, seed), current
+                        )
                     shape = (-1,) + (1,) * (x.dim() - 1)
                     estimate = current - current_sigma.view(shape) * velocity
             reference_x0[index] = estimate.to(reference_x0.dtype)
@@ -1243,7 +1643,7 @@ class DiT(nn.Module):
             mask_shape = (-1,) + (1,) * (x.dim() - 1)
             reference_x0 = torch.where(use_reference.view(mask_shape), full_estimate, 0.0)
         if null_estimate is not None:
-            reference_x0[null_reference] = null_estimate.to(reference_x0.dtype)
+            reference_x0[plan.null_ref_idx] = null_estimate.to(reference_x0.dtype)
         final_sigmas = sigma if self.reference_mode in CURRENT_REFERENCE_MODES else previous_sigmas
         reference_sigma = torch.where(use_reference, final_sigmas.to(reference_sigma.dtype), reference_sigma)
         if record_diagnostics:
@@ -1278,7 +1678,8 @@ class DiT(nn.Module):
 
     def forward(self, x, timestep, context, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, corr_router_z=None, corr_router_noise=None,
-                corr_skip_no_ref_corrector=False, record_diagnostics=True, **kwargs):
+                corr_skip_no_ref_corrector=False, record_diagnostics=True,
+                validate_timestep_sigma=True, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -1297,6 +1698,8 @@ class DiT(nn.Module):
             raise ValueError("corr_skip_no_ref_corrector must be a boolean")
         if not isinstance(record_diagnostics, bool):
             raise ValueError("record_diagnostics must be a boolean")
+        if not isinstance(validate_timestep_sigma, bool):
+            raise ValueError("validate_timestep_sigma must be a boolean")
         if self.training and corr_skip_no_ref_corrector:
             raise ValueError("corr_skip_no_ref_corrector is for sampling only")
         if not self.training:
@@ -1320,15 +1723,28 @@ class DiT(nn.Module):
 
         y, labels = self.y_embedder(context, True)
         sigma = corr_router_sigma.reshape(-1).float()
+        plan = self._plan_training_reference(
+            x, timestep, sigma, labels, corr_router_generator,
+            z=corr_router_z, noise=corr_router_noise, estimate_all=False,
+            validate_timestep_sigma=validate_timestep_sigma,
+        )
         try:
-            reference = self._training_reference(
-                x, timestep, sigma, y, labels, corr_router_generator, z=corr_router_z, noise=corr_router_noise,
-                record_diagnostics=record_diagnostics,
+            cache_ctx = (
+                grouped_moe_nograd_weight_cache()
+                if (bool(plan.estimate_ids) and self._uses_multi_nograd_passes())
+                else contextlib.nullcontext()
             )
+            with cache_ctx:
+                reference = self._training_reference(
+                    x, timestep, sigma, y, labels, corr_router_generator,
+                    z=corr_router_z, noise=corr_router_noise,
+                    record_diagnostics=record_diagnostics, plan=plan,
+                )
             # The no-grad passes above left history-free weight casts in the
             # autocast cache; drop them so this pass casts afresh (see _corr_context).
             torch.clear_autocast_cache()
-            return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
+            with self._use_label_partition(plan.student_partition):
+                return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
         finally:
             self._last_corr_null_reference_mask = None
 

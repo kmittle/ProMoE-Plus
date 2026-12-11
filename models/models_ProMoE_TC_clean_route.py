@@ -37,6 +37,7 @@ conference model; the parameters, and so the checkpoints, are the conference
 model's.
 """
 
+import contextlib
 import math
 
 import torch
@@ -44,7 +45,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import PatchEmbed
 
-from .models_ProMoE_TC import AddAuxiliaryLoss, build_label_partition
+from .models_ProMoE_TC import (
+    AddAuxiliaryLoss,
+    _dit_partition_map,
+    _select_all_batch,
+    _select_batch,
+    _tensor_version,
+    build_all_cond_label_partition,
+    build_label_partition,
+)
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
@@ -611,7 +620,42 @@ class DiT(nn.Module):
         for block in self.moe_blocks():
             block.set_phase(phase, sample_sigma=sample_sigma, record_diagnostics=record_diagnostics)
 
-    def _run(self, x, timestep, y, labels, final_layer=True):
+    @contextlib.contextmanager
+    def _use_label_partition(self, partition):
+        mapping = _dit_partition_map()
+        prev = mapping.get(self)
+        if partition is None:
+            mapping.pop(self, None)
+        else:
+            mapping[self] = partition
+        try:
+            yield
+        finally:
+            if prev is None:
+                mapping.pop(self, None)
+            else:
+                mapping[self] = prev
+
+    def _active_label_partition(self):
+        return _dit_partition_map().get(self)
+
+    def _resolve_label_partition(self, labels, batch_size, explicit_partition=None):
+        for candidate in (explicit_partition, self._active_label_partition()):
+            if (
+                candidate is not None
+                and candidate.labels is labels
+                and candidate.labels_version is not None
+                and candidate.labels_version == _tensor_version(labels)
+                and candidate.batch_size == batch_size
+                and candidate.uncond_label == UNCOND_LABEL
+                and candidate.prefix_limit is None
+            ):
+                return candidate
+        return build_label_partition(
+            labels, uncond_label=UNCOND_LABEL, expected_batch_size=batch_size
+        )
+
+    def _run(self, x, timestep, y, labels, final_layer=True, *, label_partition=None):
         """The conference forward after the label embedding."""
         if len(x.shape) != 4:
             x = x.squeeze(2)
@@ -621,7 +665,7 @@ class DiT(nn.Module):
         c = t + y                                # (N, D)
         blocks = self.moe_blocks()
         partition = (
-            build_label_partition(labels, uncond_label=UNCOND_LABEL, expected_batch_size=x.shape[0])
+            self._resolve_label_partition(labels, x.shape[0], explicit_partition=label_partition)
             if blocks
             else None
         )
@@ -682,23 +726,65 @@ class DiT(nn.Module):
         # Draw the class-label dropout once: both passes see the same labels.
         y, labels = self.y_embedder(context, True)
         sigma = clean_route_sigma.reshape(-1).float()
-        if self.moe_blocks()[0].use_uncond_expert:
-            routed_images = labels != UNCOND_LABEL
-        else:
-            routed_images = torch.ones_like(labels, dtype=torch.bool)
+        use_uncond_expert = self.moe_blocks()[0].use_uncond_expert
+        student_partition = (
+            build_label_partition(
+                labels, uncond_label=UNCOND_LABEL, expected_batch_size=x.shape[0]
+            )
+            if use_uncond_expert
+            else build_all_cond_label_partition(
+                labels, uncond_label=UNCOND_LABEL, expected_batch_size=x.shape[0]
+            )
+        )
+        has_routed = student_partition.has_cond if use_uncond_expert else x.shape[0] > 0
         try:
-            if bool(routed_images.any()):
+            if has_routed:
                 ratio = self.teacher_sigma_ratio
-                teacher_sigma = (ratio * sigma)[routed_images]
                 shape = (-1,) + (1,) * (clean_route_z.dim() - 1)
-                teacher_x = (
-                    (1.0 - teacher_sigma).view(shape) * clean_route_z[routed_images]
-                    + teacher_sigma.view(shape) * clean_route_noise[routed_images]
-                )
-                teacher_t = timestep[routed_images] * ratio
+                batch_size = int(labels.shape[0])
+                routed_idx = student_partition.cond_image_idx
+                if not use_uncond_expert or student_partition.all_cond:
+                    teacher_sigma = _select_all_batch(ratio * sigma, routed_idx, expected_batch_size=batch_size)
+                    teacher_x = (
+                        (1.0 - teacher_sigma).view(shape)
+                        * _select_all_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                        + teacher_sigma.view(shape)
+                        * _select_all_batch(clean_route_noise, routed_idx, expected_batch_size=batch_size)
+                    )
+                    teacher_t = _select_all_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                    teacher_y = _select_all_batch(
+                        y.detach(), routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True
+                    )
+                    teacher_labels = _select_all_batch(
+                        labels, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True
+                    )
+                    teacher_partition = build_all_cond_label_partition(
+                        teacher_labels,
+                        uncond_label=UNCOND_LABEL,
+                        expected_batch_size=teacher_labels.shape[0],
+                    )
+                else:
+                    teacher_sigma = _select_batch(ratio * sigma, routed_idx, expected_batch_size=batch_size)
+                    teacher_x = (
+                        (1.0 - teacher_sigma).view(shape)
+                        * _select_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                        + teacher_sigma.view(shape)
+                        * _select_batch(clean_route_noise, routed_idx, expected_batch_size=batch_size)
+                    )
+                    teacher_t = _select_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                    teacher_y = _select_batch(y.detach(), routed_idx, expected_batch_size=batch_size)
+                    teacher_labels = _select_batch(labels, routed_idx, expected_batch_size=batch_size)
+                    teacher_partition = build_all_cond_label_partition(
+                        teacher_labels,
+                        uncond_label=UNCOND_LABEL,
+                        expected_batch_size=teacher_labels.shape[0],
+                    )
                 with torch.no_grad():
                     self._set_phase("teacher", record_diagnostics=record_diagnostics)
-                    self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
+                    self._run(
+                        teacher_x, teacher_t, teacher_y, teacher_labels,
+                        final_layer=False, label_partition=teacher_partition,
+                    )
                 # Autocast caches the low-precision copy of a weight the first time
                 # the weight is cast in a region, without checking grad mode.  The
                 # copies cast in the no-grad teacher pass have no autograd history;
@@ -707,7 +793,7 @@ class DiT(nn.Module):
                 # student casts afresh, exactly like the conference forward.
                 torch.clear_autocast_cache()
             self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
-            return self._run(x, timestep, y, labels)
+            return self._run(x, timestep, y, labels, label_partition=student_partition)
         finally:
             self._set_phase(None)
 

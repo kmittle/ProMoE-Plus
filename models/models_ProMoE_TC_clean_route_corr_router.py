@@ -46,12 +46,22 @@ teacher-sourced routing-contrastive loss when ``contrastive_source`` is
 ``teacher``); from then on the corrector learns.
 """
 
+import contextlib
+
 import torch
 
+from .models_ProMoE_TC import (
+    _select_all_batch,
+    _select_batch,
+    _tensor_version,
+    build_all_cond_label_partition,
+    build_label_partition_from_tensors,
+)
 from .models_ProMoE_TC_clean_route import SparseMoeBlock as CleanRouteSparseMoeBlock
 from .models_ProMoE_TC_clean_route import UNCOND_LABEL, clean_route_align_scale, parse_clean_route_config
 from .models_ProMoE_TC_corr_router import CorrRouterBlockMixin
 from .models_ProMoE_TC_corr_router import DiT as CorrRouterDiT
+from .moe_grouped_gemm import grouped_moe_nograd_weight_cache
 
 
 #################################################################################
@@ -195,7 +205,8 @@ class DiT(CorrRouterDiT):
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, training_step=None,
-                corr_skip_no_ref_corrector=False, record_diagnostics=True, **kwargs):
+                corr_skip_no_ref_corrector=False, record_diagnostics=True,
+                validate_timestep_sigma=True, **kwargs):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -215,6 +226,8 @@ class DiT(CorrRouterDiT):
             raise ValueError("corr_skip_no_ref_corrector must be a boolean")
         if not isinstance(record_diagnostics, bool):
             raise ValueError("record_diagnostics must be a boolean")
+        if not isinstance(validate_timestep_sigma, bool):
+            raise ValueError("validate_timestep_sigma must be a boolean")
         if not self.training:
             return super().forward(
                 x, timestep, context,
@@ -232,7 +245,10 @@ class DiT(CorrRouterDiT):
         if corr_reference_x0 is not None or corr_reference_sigma is not None:
             raise ValueError("corr_router builds its own training reference; corr_reference_* is for sampling")
         sigma = clean_route_sigma.reshape(-1).float()
-        if not torch.equal(corr_router_sigma.reshape(-1).float(), sigma):
+        if (
+            corr_router_sigma is not clean_route_sigma
+            and not torch.equal(corr_router_sigma.reshape(-1).float(), sigma)
+        ):
             raise ValueError("clean_route_sigma and corr_router_sigma must be the same noise levels")
 
         align_scale = clean_route_align_scale(training_step, self.align_start_step, self.align_warmup_steps)
@@ -244,86 +260,221 @@ class DiT(CorrRouterDiT):
 
         # Draw the class-label dropout once: every pass sees the same labels.
         y, labels = self.y_embedder(context, True)
-        routed_images = labels != UNCOND_LABEL  # use_uncond_expert is required
+        estimate_all = self.teacher_input == "estimated"
+        plan = self._plan_training_reference(
+            x, timestep, sigma, labels, corr_router_generator,
+            z=clean_route_z, noise=clean_route_noise, estimate_all=estimate_all,
+            validate_timestep_sigma=validate_timestep_sigma,
+        )
+        routed_idx = plan.student_partition.cond_image_idx
+        has_routed = bool(plan.routed_ids)
+        batch_size = int(labels.shape[0])
         try:
             # The reference passes run with no phase set: a teacher record set
             # before them would be dropped by their phase changes.
-            if self.teacher_input == "estimated":
-                reference, teacher_estimate = self._training_reference_with_estimate(
-                    x, timestep, sigma, y, labels, corr_router_generator,
-                    z=clean_route_z, noise=clean_route_noise, estimate_all=True,
-                    record_diagnostics=record_diagnostics,
-                )
-                if bool(routed_images.any()):
-                    ratio = self.teacher_sigma_ratio
-                    teacher_x = teacher_estimate[routed_images]
-                    teacher_t = timestep[routed_images] * ratio
-                    with torch.no_grad():
-                        self._set_phase("teacher", record_diagnostics=record_diagnostics)
-                        # No reference: the teacher routes by the uncorrected cosines.
-                        self._run(teacher_x, teacher_t, y[routed_images], labels[routed_images], final_layer=False)
-            elif bool(routed_images.any()):
-                teacher_recorded = False
-
-                def clean_teacher_inputs():
-                    ratio = self.teacher_sigma_ratio
-                    teacher_sigma = (ratio * sigma)[routed_images]
-                    shape = (-1,) + (1,) * (clean_route_z.dim() - 1)
-                    teacher_x = (
-                        (1.0 - teacher_sigma).view(shape) * clean_route_z[routed_images]
-                        + teacher_sigma.view(shape) * clean_route_noise[routed_images]
+            use_weight_cache = bool(plan.estimate_ids) and (
+                estimate_all or self._uses_multi_nograd_passes()
+            )
+            cache_ctx = (
+                grouped_moe_nograd_weight_cache()
+                if use_weight_cache
+                else contextlib.nullcontext()
+            )
+            with cache_ctx:
+                if estimate_all:
+                    reference, teacher_estimate = self._training_reference_with_estimate(
+                        x, timestep, sigma, y, labels, corr_router_generator,
+                        z=clean_route_z, noise=clean_route_noise, estimate_all=True,
+                        record_diagnostics=record_diagnostics, plan=plan,
                     )
-                    teacher_t = timestep[routed_images] * ratio
-                    return teacher_x, teacher_t, y[routed_images], labels[routed_images]
-
-                def fused_reference_and_teacher_run(ref_x, ref_t, ref_y, ref_labels, ref_reference):
-                    nonlocal teacher_recorded
-                    if teacher_recorded:
-                        raise RuntimeError("clean_route_corr_router fused teacher pass ran more than once")
-                    teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
-                    ref_batch = ref_x.shape[0]
-                    t_x = teacher_x
-                    if t_x.dim() != ref_x.dim():
-                        t_x = t_x.reshape(-1, *ref_x.shape[1:])
-                    merged_x = torch.cat((ref_x, t_x.to(dtype=ref_x.dtype)), dim=0)
-                    merged_t = torch.cat((ref_t.reshape(-1), teacher_t.reshape(-1).to(dtype=ref_t.dtype)), dim=0)
-                    merged_y = torch.cat((ref_y, teacher_y), dim=0)
-                    merged_labels = torch.cat((ref_labels, teacher_labels), dim=0)
-                    with torch.no_grad():
-                        self._set_phase(
-                            "teacher",
-                            teacher_batch_offset=ref_batch,
-                            record_diagnostics=record_diagnostics,
+                    if has_routed:
+                        ratio = self.teacher_sigma_ratio
+                        labels_unchanged = (
+                            plan.student_partition.labels_version is not None
+                            and _tensor_version(labels) == plan.student_partition.labels_version
                         )
-                        run_kwargs = {"output_batch_limit": ref_batch}
-                        if ref_reference is not None:
-                            run_kwargs["corrector_batch_limit"] = ref_batch
-                        out = self._run(merged_x, merged_t, merged_y, merged_labels, ref_reference, **run_kwargs)
-                    teacher_recorded = True
-                    return out
+                        if plan.student_partition.all_cond:
+                            teacher_x = _select_all_batch(teacher_estimate, routed_idx, expected_batch_size=batch_size)
+                            teacher_t = _select_all_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                            teacher_y = _select_all_batch(
+                                y.detach(), routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True
+                            )
+                            teacher_labels = _select_all_batch(
+                                labels, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True
+                            )
+                        else:
+                            teacher_x = _select_batch(teacher_estimate, routed_idx, expected_batch_size=batch_size)
+                            teacher_t = _select_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                            teacher_y = _select_batch(y.detach(), routed_idx, expected_batch_size=batch_size)
+                            teacher_labels = _select_batch(labels, routed_idx, expected_batch_size=batch_size)
+                        teacher_partition = (
+                            build_all_cond_label_partition(
+                                teacher_labels,
+                                uncond_label=UNCOND_LABEL,
+                                expected_batch_size=len(plan.routed_ids),
+                            )
+                            if labels_unchanged
+                            else None
+                        )
+                        with torch.no_grad():
+                            self._set_phase("teacher", record_diagnostics=record_diagnostics)
+                            # No reference: the teacher routes by the uncorrected cosines.
+                            with self._use_label_partition(teacher_partition):
+                                self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
+                elif has_routed:
+                    teacher_recorded = False
 
-                reference, _ = self._training_reference_with_estimate(
-                    x, timestep, sigma, y, labels, corr_router_generator,
-                    z=clean_route_z, noise=clean_route_noise,
-                    final_reference_run=fused_reference_and_teacher_run,
-                    record_diagnostics=record_diagnostics,
-                )
-                if not teacher_recorded:
-                    # Every conditional image dropped its reference (zero mode): run clean teacher alone.
-                    teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
-                    with torch.no_grad():
-                        self._set_phase("teacher", record_diagnostics=record_diagnostics)
-                        self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
-            else:
-                reference = self._training_reference(
-                    x, timestep, sigma, y, labels, corr_router_generator, z=clean_route_z, noise=clean_route_noise,
-                    record_diagnostics=record_diagnostics,
-                )
+                    def clean_teacher_inputs(*, clone_all_cond: bool = False):
+                        ratio = self.teacher_sigma_ratio
+                        shape = (-1,) + (1,) * (clean_route_z.dim() - 1)
+                        if plan.student_partition.all_cond:
+                            teacher_sigma = _select_all_batch(ratio * sigma, routed_idx, expected_batch_size=batch_size)
+                            teacher_x = (
+                                (1.0 - teacher_sigma).view(shape)
+                                * _select_all_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                                + teacher_sigma.view(shape)
+                                * _select_all_batch(clean_route_noise, routed_idx, expected_batch_size=batch_size)
+                            )
+                            teacher_t = _select_all_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                            return (
+                                teacher_x,
+                                teacher_t,
+                                _select_all_batch(
+                                    y.detach(), routed_idx, expected_batch_size=batch_size, clone_if_contiguous=clone_all_cond
+                                ),
+                                _select_all_batch(
+                                    labels, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=clone_all_cond
+                                ),
+                            )
+                        teacher_sigma = _select_batch(ratio * sigma, routed_idx, expected_batch_size=batch_size)
+                        teacher_x = (
+                            (1.0 - teacher_sigma).view(shape)
+                            * _select_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                            + teacher_sigma.view(shape)
+                            * _select_batch(clean_route_noise, routed_idx, expected_batch_size=batch_size)
+                        )
+                        teacher_t = _select_batch(timestep, routed_idx, expected_batch_size=batch_size) * ratio
+                        return (
+                            teacher_x,
+                            teacher_t,
+                            _select_batch(y.detach(), routed_idx, expected_batch_size=batch_size),
+                            _select_batch(labels, routed_idx, expected_batch_size=batch_size),
+                        )
+
+                    def fused_reference_and_teacher_run(ref_x, ref_t, ref_y, ref_labels, ref_reference):
+                        nonlocal teacher_recorded
+                        if teacher_recorded:
+                            raise RuntimeError("clean_route_corr_router fused teacher pass ran more than once")
+                        teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs()
+                        ref_batch = ref_x.shape[0]
+                        t_x = teacher_x
+                        if t_x.dim() != ref_x.dim():
+                            t_x = t_x.reshape(-1, *ref_x.shape[1:])
+                        merged_x = torch.cat((ref_x, t_x.to(dtype=ref_x.dtype)), dim=0)
+                        merged_t = torch.cat((ref_t.reshape(-1), teacher_t.reshape(-1).to(dtype=ref_t.dtype)), dim=0)
+                        merged_y = torch.cat((ref_y, teacher_y), dim=0)
+                        merged_labels = torch.cat((ref_labels, teacher_labels), dim=0)
+                        merged_partition = None
+                        ref_part = self._active_label_partition()
+                        labels_unchanged = (
+                            plan.student_partition.labels_version is not None
+                            and _tensor_version(labels) == plan.student_partition.labels_version
+                        )
+                        if (
+                            labels_unchanged
+                            and ref_part is not None
+                            and ref_part.labels is ref_labels
+                            and ref_part.labels_version is not None
+                            and ref_part.labels_version == _tensor_version(ref_labels)
+                            and ref_part.batch_size == ref_batch
+                        ):
+                            teacher_batch = int(teacher_labels.shape[0])
+                            merged_batch = ref_batch + teacher_batch
+                            if ref_part.all_cond:
+                                merged_partition = build_all_cond_label_partition(
+                                    merged_labels,
+                                    uncond_label=UNCOND_LABEL,
+                                    prefix_limit=ref_batch,
+                                    expected_batch_size=merged_batch,
+                                )
+                            else:
+                                teacher_idx = torch.arange(
+                                    ref_batch,
+                                    merged_batch,
+                                    device=merged_labels.device,
+                                    dtype=torch.long,
+                                )
+                                merged_cond_idx = (
+                                    teacher_idx
+                                    if not ref_part.has_cond
+                                    else torch.cat((ref_part.cond_image_idx, teacher_idx), dim=0)
+                                )
+                                merged_partition = build_label_partition_from_tensors(
+                                    merged_labels,
+                                    cond_image_idx=merged_cond_idx,
+                                    uncond_image_idx=ref_part.uncond_image_idx,
+                                    all_cond=False,
+                                    has_cond=True,
+                                    has_uncond=ref_part.has_uncond,
+                                    uncond_label=UNCOND_LABEL,
+                                    prefix_limit=ref_batch,
+                                    prefix_cond_count=int(ref_part.cond_image_idx.numel()),
+                                    expected_batch_size=merged_batch,
+                                )
+                        with torch.no_grad():
+                            self._set_phase(
+                                "teacher",
+                                teacher_batch_offset=ref_batch,
+                                record_diagnostics=record_diagnostics,
+                            )
+                            run_kwargs = {"output_batch_limit": ref_batch}
+                            if ref_reference is not None:
+                                run_kwargs["corrector_batch_limit"] = ref_batch
+                            with self._use_label_partition(merged_partition):
+                                out = self._run(
+                                    merged_x, merged_t, merged_y, merged_labels, ref_reference, **run_kwargs
+                                )
+                        teacher_recorded = True
+                        return out
+
+                    reference, _ = self._training_reference_with_estimate(
+                        x, timestep, sigma, y, labels, corr_router_generator,
+                        z=clean_route_z, noise=clean_route_noise,
+                        final_reference_run=fused_reference_and_teacher_run,
+                        record_diagnostics=record_diagnostics, plan=plan,
+                    )
+                    if not teacher_recorded:
+                        # Every conditional image dropped its reference (zero mode): run clean teacher alone.
+                        teacher_x, teacher_t, teacher_y, teacher_labels = clean_teacher_inputs(clone_all_cond=True)
+                        labels_unchanged = (
+                            plan.student_partition.labels_version is not None
+                            and _tensor_version(labels) == plan.student_partition.labels_version
+                        )
+                        teacher_partition = (
+                            build_all_cond_label_partition(
+                                teacher_labels,
+                                uncond_label=UNCOND_LABEL,
+                                expected_batch_size=len(plan.routed_ids),
+                            )
+                            if labels_unchanged
+                            else None
+                        )
+                        with torch.no_grad():
+                            self._set_phase("teacher", record_diagnostics=record_diagnostics)
+                            with self._use_label_partition(teacher_partition):
+                                self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
+                else:
+                    reference = self._training_reference(
+                        x, timestep, sigma, y, labels, corr_router_generator,
+                        z=clean_route_z, noise=clean_route_noise,
+                        record_diagnostics=record_diagnostics, plan=plan,
+                    )
             # The no-grad passes above left history-free weight casts in the
             # autocast cache; drop them so the student casts afresh.
             torch.clear_autocast_cache()
             self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
-            return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
+            with self._use_label_partition(plan.student_partition):
+                return self._run(x, timestep, y, labels, reference, record=record_diagnostics)
         finally:
             self._last_corr_null_reference_mask = None
             self._set_phase(None)

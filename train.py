@@ -3607,6 +3607,7 @@ def worker(gpu, cfg):
     accum_loss_dict = None
     log_interval = max(1, int(cfg.log_interval))
     log_step = False
+    validated_timestep_sigma_once = False
     hw_monitor.reset_window()
     while step < cfg.num_steps:
         if accum_steps == 0:
@@ -3633,7 +3634,7 @@ def worker(gpu, cfg):
 
         if cfg.use_pre_latents:
             rank_img_paths, rank_img_y, rank_img_z = img_batch
-            rank_img_z_is_all_zero = bool(torch.all(rank_img_z == 0))
+            rank_img_z_is_all_zero = not bool(rank_img_z.any())
             assert not rank_img_z_is_all_zero, "error: rank_img_z is all zero"
             rank_img_y, rank_img_z = rank_img_y.to(gpu, non_blocking=True), rank_img_z.to(gpu, non_blocking=True)
         else:
@@ -3710,6 +3711,12 @@ def worker(gpu, cfg):
             arg_c['corr_router_generator'] = _corr_router_generator(
                 global_seed, step, accum_steps, cfg.rank, z.device
             )
+            # Validate t == 1000 * sigma on the first step of each run (and whenever
+            # num_train_timesteps != 1000); steady-state steps skip the redundant GPU sync.
+            arg_c['validate_timestep_sigma'] = (
+                (not validated_timestep_sigma_once)
+                or (float(cfg.num_train_timesteps) != 1000.0)
+            )
 
         if cfg.model_name in CLEAN_ROUTE_MODELS or cfg.model_name in CORR_ROUTER_MODELS:
             arg_c['record_diagnostics'] = log_step
@@ -3717,6 +3724,7 @@ def worker(gpu, cfg):
         with step_timer.instrument_model(model.module):
             with amp.autocast(dtype=cfg.param_dtype, enabled=use_amp):
                 model_output = model(noised_z_in, t, **arg_c)
+        validated_timestep_sigma_once = True
         
         loss_dict = {}
         loss_dict["loss"] = 0

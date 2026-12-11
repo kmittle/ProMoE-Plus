@@ -2,10 +2,23 @@ import torch
 import torch.nn as nn
 import numpy as np
 import math
+import threading
 from functools import partial
 import torch.nn.functional as F
 from itertools import repeat
 import collections.abc
+
+try:
+    from torch.utils._python_dispatch import _get_current_dispatch_mode
+except Exception:  # pragma: no cover
+    _get_current_dispatch_mode = None
+
+_ARE_FUNCTORCH_TRANSFORMS_ACTIVE = getattr(torch._C, "_are_functorch_transforms_active", None)
+_IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
+_IS_TORCH_FUNCTION_MODE_ENABLED = getattr(torch._C, "_is_torch_function_mode_enabled", None)
+
+_TIMESTEP_FREQ_CACHE_LOCK = threading.Lock()
+_TIMESTEP_FREQ_CACHE: dict[tuple[int, float, torch.device], torch.Tensor] = {}
 
 # From PyTorch internals
 def _ntuple(n):
@@ -189,9 +202,43 @@ class TimestepEmbedder(nn.Module):
         """
         # https://github.com/openai/glide-text2im/blob/main/glide_text2im/nn.py
         half = dim // 2
-        freqs = torch.exp(
-            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
-        ).to(device=t.device)
+        device = t.device
+        # Short-circuit compiler/JIT checks before runtime dispatch/functorch probes so
+        # torch.compile(fullgraph=True), torch.export, and torch.jit.trace stay graph-break-free.
+        can_cache = (
+            device.type != "meta"
+            and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+            and not torch.jit.is_tracing()
+            and type(t) is torch.Tensor
+            and (_get_current_dispatch_mode is None or _get_current_dispatch_mode() is None)
+            and not (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and bool(_IS_TORCH_FUNCTION_MODE_ENABLED()))
+            and not (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and bool(_ARE_FUNCTORCH_TRANSFORMS_ACTIVE()))
+            and not (_IS_FUNCTIONAL_TENSOR is not None and bool(_IS_FUNCTIONAL_TENSOR(t)))
+        )
+        if not can_cache:
+            freqs = torch.exp(
+                -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+            ).to(device=device)
+        else:
+            cache_key = (int(dim), float(max_period), device)
+            with _TIMESTEP_FREQ_CACHE_LOCK:
+                freqs = _TIMESTEP_FREQ_CACHE.get(cache_key)
+            if freqs is None:
+                with torch.inference_mode(False), torch.no_grad():
+                    freqs = torch.exp(
+                        -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+                    ).to(device=device)
+                is_plain_tensor = (
+                    type(freqs) is torch.Tensor
+                    and not (_IS_FUNCTIONAL_TENSOR is not None and bool(_IS_FUNCTIONAL_TENSOR(freqs)))
+                )
+                if is_plain_tensor:
+                    if device.type == "cuda":
+                        # One-time sync on cold CUDA publication so other streams
+                        # never observe an in-flight frequency tensor.
+                        torch.cuda.current_stream(device).synchronize()
+                    with _TIMESTEP_FREQ_CACHE_LOCK:
+                        freqs = _TIMESTEP_FREQ_CACHE.setdefault(cache_key, freqs)
         args = t[:, None].float() * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:

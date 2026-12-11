@@ -687,6 +687,10 @@ class LabelPartitionAndSkipContrastiveTests(unittest.TestCase):
                 torch.manual_seed(h.DROPOUT_SEED)
                 try:
                     with mock.patch.object(
+                        model,
+                        "_run",
+                        wraps=model._run,
+                    ) as spy_run, mock.patch.object(
                         corr_router,
                         "build_label_partition",
                         wraps=conference.build_label_partition,
@@ -705,8 +709,11 @@ class LabelPartitionAndSkipContrastiveTests(unittest.TestCase):
                     for b in blocks:
                         del b.compute_routing_contrastive_loss
 
-                # Exactly 1 partition built per _run pass (not per MoE block), and 0 fallback builds.
-                self.assertEqual(spy_corr_part.call_count, expected_runs)
+                # Stage 1.5 prebuilds every pass's LabelPartition from a single packed D2H
+                # plan at DiT.forward entry: all expected_runs passes execute with 0 fallback
+                # build_label_partition calls inside _run or MoE blocks.
+                self.assertEqual(spy_run.call_count, expected_runs)
+                self.assertEqual(spy_corr_part.call_count, 0)
                 self.assertEqual(spy_conf_part.call_count, 0)
                 # Contrastive loss ran ONLY on the 1 student pass per block (skipped on reference & teacher).
                 for b in blocks:

@@ -13,6 +13,16 @@ from .phase_metric import PhaseConditionedRoutingMetric
 
 
 _THREAD_MOE_STATE = threading.local()
+_THREAD_DIT_PARTITION = threading.local()
+
+
+def _dit_partition_map() -> weakref.WeakKeyDictionary:
+    """Per-thread prebuilt ``LabelPartition`` override map keyed by DiT instance."""
+    mapping = getattr(_THREAD_DIT_PARTITION, "partitions", None)
+    if mapping is None:
+        mapping = weakref.WeakKeyDictionary()
+        _THREAD_DIT_PARTITION.partitions = mapping
+    return mapping
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -20,6 +30,49 @@ def _tensor_version(tensor: torch.Tensor) -> int | None:
     if tensor.is_inference():
         return None
     return int(tensor._version)
+
+
+def _select_batch(
+    tensor: torch.Tensor,
+    index: torch.Tensor,
+    *,
+    expected_batch_size: int | None = None,
+) -> torch.Tensor:
+    """Zero-sync integer dim-0 gather preserving non-contiguous (e.g. channels_last) layout."""
+    if expected_batch_size is not None and (
+        tensor.dim() == 0 or int(tensor.shape[0]) != int(expected_batch_size)
+    ):
+        raise IndexError(
+            f"The shape of the mask [{expected_batch_size}] at index 0 does not match "
+            f"the shape of the indexed tensor {list(tensor.shape)} at index 0"
+        )
+    if tensor.is_contiguous():
+        return tensor.index_select(0, index)
+    return tensor[index]
+
+
+def _select_all_batch(
+    tensor: torch.Tensor,
+    index: torch.Tensor,
+    *,
+    expected_batch_size: int | None = None,
+    clone_if_contiguous: bool = False,
+) -> torch.Tensor:
+    """Zero-sync all-row gather matching ``tensor[all_true_mask]`` strides on non-contiguous inputs."""
+    if expected_batch_size is not None and (
+        tensor.dim() == 0 or int(tensor.shape[0]) != int(expected_batch_size)
+    ):
+        raise IndexError(
+            f"The shape of the mask [{expected_batch_size}] at index 0 does not match "
+            f"the shape of the indexed tensor {list(tensor.shape)} at index 0"
+        )
+    if tensor.is_contiguous() and (
+        tensor.dim() == 0
+        or int(tensor.shape[0]) != 1
+        or int(tensor.stride(0)) == int(tensor.numel())
+    ):
+        return tensor.clone() if clone_if_contiguous else tensor
+    return tensor[index]
 
 
 def _moe_runtime_state(block: nn.Module) -> dict:
@@ -65,6 +118,172 @@ class LabelPartition:
     prefix_cond_count: int = 0
 
 
+def build_label_partition_from_tensors(
+    labels: torch.Tensor,
+    *,
+    cond_image_idx: torch.Tensor,
+    uncond_image_idx: torch.Tensor,
+    all_cond: bool,
+    has_cond: bool,
+    has_uncond: bool,
+    uncond_label: int = 1000,
+    prefix_limit: int | None = None,
+    prefix_cond_count: int = 0,
+    expected_batch_size: int | None = None,
+) -> LabelPartition:
+    """Build a ``LabelPartition`` from already-on-device index tensors (zero D2H/H2D copy)."""
+    flat = labels.reshape(-1)
+    batch_size = int(flat.shape[0])
+    if expected_batch_size is not None and batch_size != expected_batch_size:
+        raise RuntimeError(
+            f"labels shape {tuple(labels.shape)} is invalid for batch_size={expected_batch_size}"
+        )
+    if int(cond_image_idx.numel()) + int(uncond_image_idx.numel()) != batch_size:
+        raise RuntimeError(
+            f"label partition counts ({int(cond_image_idx.numel())} + {int(uncond_image_idx.numel())}) "
+            f"do not match batch_size={batch_size}"
+        )
+    return LabelPartition(
+        labels=labels,
+        labels_version=_tensor_version(labels),
+        batch_size=batch_size,
+        cond_image_idx=cond_image_idx,
+        uncond_image_idx=uncond_image_idx,
+        all_cond=bool(all_cond),
+        has_cond=bool(has_cond),
+        has_uncond=bool(has_uncond),
+        uncond_label=uncond_label,
+        prefix_limit=prefix_limit,
+        prefix_cond_count=int(prefix_cond_count),
+    )
+
+
+def build_contiguous_split_label_partition(
+    labels: torch.Tensor,
+    *,
+    cond_count: int,
+    uncond_count: int,
+    uncond_label: int = 1000,
+    prefix_limit: int | None = None,
+    expected_batch_size: int | None = None,
+) -> LabelPartition:
+    """Zero-copy GPU ``LabelPartition`` for ``[0..cond_count)`` cond and ``[cond_count..B)`` uncond."""
+    flat = labels.reshape(-1)
+    batch_size = int(flat.shape[0])
+    if expected_batch_size is not None and batch_size != expected_batch_size:
+        raise RuntimeError(
+            f"labels shape {tuple(labels.shape)} is invalid for batch_size={expected_batch_size}"
+        )
+    cond_count = int(cond_count)
+    uncond_count = int(uncond_count)
+    if cond_count < 0 or uncond_count < 0 or cond_count + uncond_count != batch_size:
+        raise RuntimeError(
+            f"label partition counts ({cond_count} + {uncond_count}) do not match batch_size={batch_size}"
+        )
+    device = labels.device
+    all_cond = uncond_count == 0
+    has_cond = cond_count > 0
+    has_uncond = uncond_count > 0
+    cond_image_idx = torch.arange(cond_count, device=device, dtype=torch.long)
+    uncond_image_idx = (
+        cond_image_idx.new_empty(0)
+        if not has_uncond
+        else torch.arange(cond_count, batch_size, device=device, dtype=torch.long)
+    )
+    prefix_cond_count = (
+        0 if prefix_limit is None else max(0, min(int(prefix_limit), cond_count))
+    )
+    return LabelPartition(
+        labels=labels,
+        labels_version=_tensor_version(labels),
+        batch_size=batch_size,
+        cond_image_idx=cond_image_idx,
+        uncond_image_idx=uncond_image_idx,
+        all_cond=all_cond,
+        has_cond=has_cond,
+        has_uncond=has_uncond,
+        uncond_label=uncond_label,
+        prefix_limit=prefix_limit,
+        prefix_cond_count=prefix_cond_count,
+    )
+
+
+def build_label_partition_from_lists(
+    labels: torch.Tensor,
+    *,
+    cond_ids: list[int] | tuple[int, ...],
+    uncond_ids: list[int] | tuple[int, ...],
+    uncond_label: int = 1000,
+    prefix_limit: int | None = None,
+    expected_batch_size: int | None = None,
+) -> LabelPartition:
+    """Build a ``LabelPartition`` from already-known CPU index lists using at most one H2D copy."""
+    flat = labels.reshape(-1)
+    batch_size = int(flat.shape[0])
+    if expected_batch_size is not None and batch_size != expected_batch_size:
+        raise RuntimeError(
+            f"labels shape {tuple(labels.shape)} is invalid for batch_size={expected_batch_size}"
+        )
+    cond_tuple = tuple(cond_ids)
+    uncond_tuple = tuple(uncond_ids)
+    if len(cond_tuple) + len(uncond_tuple) != batch_size:
+        raise RuntimeError(
+            f"label partition counts ({len(cond_tuple)} + {len(uncond_tuple)}) do not match batch_size={batch_size}"
+        )
+    device = labels.device
+    all_cond = len(uncond_tuple) == 0
+    has_cond = len(cond_tuple) > 0
+    has_uncond = len(uncond_tuple) > 0
+    if prefix_limit is None:
+        prefix_cond_count = 0
+    else:
+        prefix_cond_count = sum(1 for idx in cond_tuple if idx < prefix_limit)
+    if all_cond:
+        cond_image_idx = torch.arange(batch_size, device=device, dtype=torch.long)
+        uncond_image_idx = cond_image_idx.new_empty(0)
+    elif not has_cond:
+        cond_image_idx = torch.empty(0, device=device, dtype=torch.long)
+        uncond_image_idx = torch.arange(batch_size, device=device, dtype=torch.long)
+    else:
+        packed = torch.tensor(cond_tuple + uncond_tuple, device=device, dtype=torch.long)
+        n_cond = len(cond_tuple)
+        cond_image_idx = packed[:n_cond]
+        uncond_image_idx = packed[n_cond:]
+    return LabelPartition(
+        labels=labels,
+        labels_version=_tensor_version(labels),
+        batch_size=batch_size,
+        cond_image_idx=cond_image_idx,
+        uncond_image_idx=uncond_image_idx,
+        all_cond=all_cond,
+        has_cond=has_cond,
+        has_uncond=has_uncond,
+        uncond_label=uncond_label,
+        prefix_limit=prefix_limit,
+        prefix_cond_count=prefix_cond_count,
+    )
+
+
+def build_all_cond_label_partition(
+    labels: torch.Tensor,
+    *,
+    uncond_label: int = 1000,
+    prefix_limit: int | None = None,
+    expected_batch_size: int | None = None,
+) -> LabelPartition:
+    """Zero-sync ``LabelPartition`` when the caller guarantees every label is conditional."""
+    flat = labels.reshape(-1)
+    batch_size = int(flat.shape[0])
+    return build_contiguous_split_label_partition(
+        labels,
+        cond_count=batch_size,
+        uncond_count=0,
+        uncond_label=uncond_label,
+        prefix_limit=prefix_limit,
+        expected_batch_size=expected_batch_size,
+    )
+
+
 def build_label_partition(
     labels: torch.Tensor,
     *,
@@ -79,43 +298,16 @@ def build_label_partition(
         raise RuntimeError(
             f"labels shape {tuple(labels.shape)} is invalid for batch_size={expected_batch_size}"
         )
-    device = labels.device
     uncond_flags = (flat == uncond_label).tolist()
     cond_ids = [idx for idx, is_uncond in enumerate(uncond_flags) if not is_uncond]
     uncond_ids = [idx for idx, is_uncond in enumerate(uncond_flags) if is_uncond]
-    all_cond = len(uncond_ids) == 0
-    has_cond = len(cond_ids) > 0
-    has_uncond = len(uncond_ids) > 0
-    if prefix_limit is None:
-        prefix_cond_count = 0
-    else:
-        prefix_cond_count = sum(1 for idx in cond_ids if idx < prefix_limit)
-    cond_image_idx = (
-        torch.arange(batch_size, device=device, dtype=torch.long)
-        if all_cond
-        else torch.tensor(cond_ids, device=device, dtype=torch.long)
-    )
-    uncond_image_idx = (
-        cond_image_idx.new_empty(0)
-        if not has_uncond
-        else (
-            torch.arange(batch_size, device=device, dtype=torch.long)
-            if not has_cond
-            else torch.tensor(uncond_ids, device=device, dtype=torch.long)
-        )
-    )
-    return LabelPartition(
-        labels=labels,
-        labels_version=_tensor_version(labels),
-        batch_size=batch_size,
-        cond_image_idx=cond_image_idx,
-        uncond_image_idx=uncond_image_idx,
-        all_cond=all_cond,
-        has_cond=has_cond,
-        has_uncond=has_uncond,
+    return build_label_partition_from_lists(
+        labels,
+        cond_ids=cond_ids,
+        uncond_ids=uncond_ids,
         uncond_label=uncond_label,
         prefix_limit=prefix_limit,
-        prefix_cond_count=prefix_cond_count,
+        expected_batch_size=expected_batch_size,
     )
 
 
@@ -410,12 +602,12 @@ class SparseMoeBlock(nn.Module):
                 self.compute_router(hidden_states, labels, timestep)
             )
         batch_size, seq_len, hidden_dim = hidden_states.shape
-        
+
         flat_input = hidden_states.view(-1, hidden_dim)
         flat_weights = router_weights.view(-1, self.top_k)
         flat_indices = expert_indices.view(-1, self.top_k)
         total_tokens = batch_size * seq_len
-        
+
         ### process routed experts and unconditional expert
         use_grouped, grouped_cap = can_use_grouped_gemm(self.experts, hidden_states)
         if use_grouped and grouped_cap is not None:
@@ -449,14 +641,14 @@ class SparseMoeBlock(nn.Module):
                     dummy_input = torch.zeros(1, hidden_dim, device=hidden_states.device)
                     dummy_output = self.experts[expert_id](dummy_input).float()
                     final_output[0] += dummy_output[0] * 0
-        
+
         final_output = final_output.view(batch_size, seq_len, hidden_dim)
-        
+
         ### process shared experts
         if self.use_shared_expert:
             shared_output = self.shared_expert(hidden_states)
             final_output += shared_output
-        
+
         loss = load_balance_loss  # None
         ### routing contrastive loss
         if (

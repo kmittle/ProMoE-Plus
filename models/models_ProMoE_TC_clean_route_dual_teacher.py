@@ -10,10 +10,18 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .models_ProMoE_TC import (
+    _select_all_batch,
+    _select_batch,
+    _tensor_version,
+    build_all_cond_label_partition,
+    build_label_partition,
+)
 from .models_ProMoE_TC_clean_route import DiT as CleanRouteDiT
 from .models_ProMoE_TC_clean_route import SparseMoeBlock as CleanRouteBlock
 from .models_ProMoE_TC_clean_route import clean_route_align_scale, UNCOND_LABEL
 from .models_ProMoE_TC_corr_router import draw_reference_plan, estimate_clean_latent, NUM_TRAIN_TIMESTEPS
+from .moe_grouped_gemm import grouped_moe_nograd_weight_cache
 
 
 class SparseMoeBlock(CleanRouteBlock):
@@ -96,37 +104,90 @@ class DiT(CleanRouteDiT):
 
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_generator=None, training_step=None,
-                record_diagnostics=True, **kwargs):
+                record_diagnostics=True, validate_timestep_sigma=True, **kwargs):
         if not isinstance(record_diagnostics, bool):
             raise ValueError("record_diagnostics must be a boolean")
+        if not isinstance(validate_timestep_sigma, bool):
+            raise ValueError("validate_timestep_sigma must be a boolean")
         if not self.training:
             return super().forward(x, timestep, context)
         if any(v is None for v in (clean_route_z, clean_route_noise, clean_route_sigma, corr_router_generator)):
             raise ValueError("dual teacher training requires clean-route inputs and corr_router_generator")
         sigma = clean_route_sigma.reshape(-1).float()
-        if not torch.allclose(timestep.float(), sigma * NUM_TRAIN_TIMESTEPS, rtol=1e-4, atol=1e-3):
+        if validate_timestep_sigma and not torch.allclose(
+            timestep.float(), sigma * NUM_TRAIN_TIMESTEPS, rtol=1e-4, atol=1e-3
+        ):
             raise ValueError("dual teacher assumes timestep = 1000 * sigma")
         scale = clean_route_align_scale(training_step, self.align_start_step, self.align_warmup_steps)
         for block in self.moe_blocks():
             block.align_scale = scale
         y, labels = self.y_embedder(context, True)
-        routed, reference_sigma = draw_reference_plan(sigma, labels, self.skip_intervals, 0.0, corr_router_generator)
+        _, reference_sigma = draw_reference_plan(sigma, labels, self.skip_intervals, 0.0, corr_router_generator)
+        student_partition = build_label_partition(
+            labels, uncond_label=UNCOND_LABEL, expected_batch_size=x.shape[0]
+        )
         try:
-            if bool(routed.any()):
-                estimate = estimate_clean_latent(
-                    self._reference_velocity, x[routed], timestep[routed], sigma[routed], reference_sigma[routed],
-                    y[routed], labels[routed],
-                ).to(x.dtype)
-                with torch.no_grad():
-                    self._set_phase("teacher", record_diagnostics=record_diagnostics)
-                    self._run(
-                        torch.cat((clean_route_z[routed], estimate)),
-                        torch.zeros_like(timestep[routed]).repeat(2),
-                        y[routed].repeat(2, 1), labels[routed].repeat(2), final_layer=False,
+            if student_partition.has_cond:
+                with grouped_moe_nograd_weight_cache():
+                    batch_size = int(labels.shape[0])
+                    routed_idx = student_partition.cond_image_idx
+                    if student_partition.all_cond:
+                        x_r = _select_all_batch(x, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                        t_r = _select_all_batch(timestep, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                        sigma_r = _select_all_batch(sigma, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                        ref_sigma_r = _select_all_batch(reference_sigma, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                        y_r = _select_all_batch(y.detach(), routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                        labels_r = _select_all_batch(labels, routed_idx, expected_batch_size=batch_size, clone_if_contiguous=True)
+                    else:
+                        x_r = _select_batch(x, routed_idx, expected_batch_size=batch_size)
+                        t_r = _select_batch(timestep, routed_idx, expected_batch_size=batch_size)
+                        sigma_r = _select_batch(sigma, routed_idx, expected_batch_size=batch_size)
+                        ref_sigma_r = _select_batch(reference_sigma, routed_idx, expected_batch_size=batch_size)
+                        y_r = _select_batch(y.detach(), routed_idx, expected_batch_size=batch_size)
+                        labels_r = _select_batch(labels, routed_idx, expected_batch_size=batch_size)
+                    routed_partition = build_all_cond_label_partition(
+                        labels_r,
+                        uncond_label=UNCOND_LABEL,
+                        expected_batch_size=labels_r.shape[0],
                     )
+                    with self._use_label_partition(routed_partition):
+                        estimate = estimate_clean_latent(
+                            self._reference_velocity, x_r, t_r, sigma_r, ref_sigma_r, y_r, labels_r,
+                        ).to(x.dtype)
+                    if student_partition.all_cond:
+                        z_t = _select_all_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                        t_t_base = _select_all_batch(timestep, routed_idx, expected_batch_size=batch_size)
+                        y_t_base = _select_all_batch(y.detach(), routed_idx, expected_batch_size=batch_size)
+                        labels_t_base = _select_all_batch(labels, routed_idx, expected_batch_size=batch_size)
+                    else:
+                        z_t = _select_batch(clean_route_z, routed_idx, expected_batch_size=batch_size)
+                        t_t_base = _select_batch(timestep, routed_idx, expected_batch_size=batch_size)
+                        y_t_base = _select_batch(y.detach(), routed_idx, expected_batch_size=batch_size)
+                        labels_t_base = _select_batch(labels, routed_idx, expected_batch_size=batch_size)
+                    teacher_labels = labels_t_base.repeat(2)
+                    teacher_partition = (
+                        build_all_cond_label_partition(
+                            teacher_labels,
+                            uncond_label=UNCOND_LABEL,
+                            expected_batch_size=teacher_labels.shape[0],
+                        )
+                        if (
+                            student_partition.labels_version is not None
+                            and _tensor_version(labels) == student_partition.labels_version
+                        )
+                        else None
+                    )
+                    with torch.no_grad():
+                        self._set_phase("teacher", record_diagnostics=record_diagnostics)
+                        self._run(
+                            torch.cat((z_t, estimate)),
+                            torch.zeros_like(t_t_base).repeat(2),
+                            y_t_base.repeat(2, 1), teacher_labels, final_layer=False,
+                            label_partition=teacher_partition,
+                        )
             torch.clear_autocast_cache()
             self._set_phase("student", sample_sigma=sigma, record_diagnostics=record_diagnostics)
-            return self._run(x, timestep, y, labels)
+            return self._run(x, timestep, y, labels, label_partition=student_partition)
         finally:
             self._set_phase(None)
 
