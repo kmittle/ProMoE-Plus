@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -122,6 +123,11 @@ def _run_ddp_extrema_and_stats_worker(rank, world_size, init_file, output_dir, s
             corr_stats = train._collect_corr_router_stats(model)
             clean_stats = train._collect_clean_route_stats(model)
             train._reduce_clean_route_stats(clean_stats)
+            with mock.patch.object(dist, "all_reduce", wraps=dist.all_reduce) as all_reduce:
+                combined = train._collect_training_route_stats(model, clean_route=True, corr_router=True)
+            assert [call.kwargs["op"] for call in all_reduce.call_args_list] == [dist.ReduceOp.SUM, dist.ReduceOp.MAX]
+            for name, value in {**corr_stats, **clean_stats}.items():
+                torch.testing.assert_close(combined[name], value, rtol=1e-6, atol=1e-7)
             payload = {
                 "corr_stats": {k: float(v) for k, v in corr_stats.items()},
                 "clean_stats": {k: float(v) for k, v in clean_stats.items()},

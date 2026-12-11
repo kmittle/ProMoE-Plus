@@ -442,39 +442,45 @@ def _assert_zero_ptxas_spills(
     ptx: str,
     sm: int,
     label: str,
+    *,
+    output: str | None = None,
+    enable_fp_fusion: bool = True,
 ) -> None:
-    """Assemble PTX with Triton's exact ``ptxas -v`` flags and assert zero register spills."""
-    ptxas = _find_ptxas()
-    test_case.assertTrue(ptxas, msg=f"{label}: ptxas binary not found for spill verification")
+    """Check ptxas diagnostics, assembling PTX when the compiler log is unavailable."""
     arch = "sm_90a" if sm == 90 else f"sm_{sm}"
-    line_info = [] if os.environ.get("TRITON_DISABLE_LINE_INFO") else ["-lineinfo"]
-    opt_level = ["--opt-level", "0"] if os.environ.get("DISABLE_PTXAS_OPT", "0") == "1" else []
-    with tempfile.TemporaryDirectory() as tmpdir:
-        ptx_path = os.path.join(tmpdir, "kernel.ptx")
-        cubin_path = os.path.join(tmpdir, "kernel.cubin")
-        with open(ptx_path, "w", encoding="utf-8") as fh:
-            fh.write(ptx)
-        proc = subprocess.run(
-            [ptxas, *line_info, "-v", *opt_level, f"--gpu-name={arch}", ptx_path, "-o", cubin_path],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        output = f"{proc.stdout}\n{proc.stderr}"
-        test_case.assertEqual(
-            proc.returncode,
-            0,
-            msg=f"{label} ({arch}) ptxas -v failed:\n{output}",
-        )
-        m_spill = re.search(
-            r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads",
-            output,
-        )
-        test_case.assertIsNotNone(
-            m_spill,
-            msg=f"{label} ({arch}) ptxas -v output missing spill summary:\n{output}",
-        )
-        stack_b, spill_st, spill_ld = (int(x) for x in m_spill.groups())
+    if output is None:
+        ptxas = _find_ptxas()
+        test_case.assertTrue(ptxas, msg=f"{label}: ptxas binary not found for spill verification")
+        line_info = [] if os.environ.get("TRITON_DISABLE_LINE_INFO") else ["-lineinfo"]
+        fmad = [] if enable_fp_fusion else ["--fmad=false"]
+        opt_level = ["--opt-level", "0"] if os.environ.get("DISABLE_PTXAS_OPT", "0") == "1" else []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ptx_path = os.path.join(tmpdir, "kernel.ptx")
+            cubin_path = os.path.join(tmpdir, "kernel.cubin")
+            with open(ptx_path, "w", encoding="utf-8") as fh:
+                fh.write(ptx)
+            proc = subprocess.run(
+                [ptxas, *line_info, *fmad, "-v", *opt_level, f"--gpu-name={arch}", ptx_path, "-o", cubin_path],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            output = f"{proc.stdout}\n{proc.stderr}"
+            test_case.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"{label} ({arch}) ptxas -v failed:\n{output}",
+            )
+    spill_summaries = re.findall(
+        r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads",
+        output,
+    )
+    test_case.assertTrue(
+        spill_summaries,
+        msg=f"{label} ({arch}) ptxas -v output missing spill summary:\n{output}",
+    )
+    for summary in spill_summaries:
+        stack_b, spill_st, spill_ld = map(int, summary)
         test_case.assertEqual(
             (stack_b, spill_st, spill_ld),
             (0, 0, 0),
@@ -852,6 +858,20 @@ def _run_offline_compilation_assertions(test_case: unittest.TestCase) -> None:
 
 
 class TritonGroupedGemmTests(unittest.TestCase):
+    def test_captured_ptxas_output_enforces_zero_spills(self):
+        summary = "{} bytes stack frame, {} bytes spill stores, {} bytes spill loads"
+        zero_spills = summary.format(0, 0, 0)
+        nonzero_spills = summary.format(16, 12, 24)
+        with mock.patch.object(subprocess, "run") as run:
+            _assert_zero_ptxas_spills(self, "", 90, "captured", output=f"{zero_spills}\n{zero_spills}")
+            with self.assertRaisesRegex(AssertionError, "register spills"):
+                _assert_zero_ptxas_spills(self, "", 90, "captured", output=nonzero_spills)
+            with self.assertRaisesRegex(AssertionError, "register spills"):
+                _assert_zero_ptxas_spills(self, "", 90, "captured", output=f"{zero_spills}\n{nonzero_spills}")
+            with self.assertRaisesRegex(AssertionError, "missing spill summary"):
+                _assert_zero_ptxas_spills(self, "", 80, "captured", output="ptxas warning")
+            run.assert_not_called()
+
     def test_input_validation_errors(self):
         if not tgg.is_triton_available():
             self.skipTest("Triton not installed")

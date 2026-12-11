@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 import logging
+import functools
 import os
 import threading
 import weakref
@@ -38,17 +39,27 @@ _ARE_FUNCTORCH_TRANSFORMS_ACTIVE = getattr(torch._C, "_are_functorch_transforms_
 _IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
 _IS_TORCH_FUNCTION_MODE_ENABLED = getattr(torch._C, "_is_torch_function_mode_enabled", None)
 
-from .modules import MoeMLP
+from .modules import MoeMLP, cache_linear_gelu_weights
 from .triton_grouped_gemm import (
+    _is_triton_interpret,
     is_triton_available,
     triton_grouped_mm,
     triton_grouped_mm_unchecked,
+    triton_moe_down,
+    triton_moe_up,
 )
+
+from .triton_moe_bridge import (
+    gather_cast_expert_rows, padded_bias_gelu, project_padded_experts, unpad_bias_weight_unpermute,
+)
+from .triton_dit_kernels import fused_gated_residual_add
 
 ENV_MOE_GROUPED_GEMM = "PROMOE_MOE_GROUPED_GEMM"
 ENV_MOE_GROUPED_GEMM_BACKEND = "PROMOE_MOE_GROUPED_GEMM_BACKEND"
 ENV_MOE_GROUPED_GEMM_ALLOW_SM80 = "PROMOE_MOE_GROUPED_GEMM_ALLOW_SM80_FALLBACK"
 GROUP_ALIGN = 16
+_SORT_BOUNDARIES = {}
+_SORT_BOUNDARIES_LOCK = threading.Lock()
 
 _VALID_BACKENDS = ("auto", "cutlass", "triton")
 _CONFIGURED_ENABLED: bool | None = None
@@ -151,17 +162,16 @@ def _get_grouped_mm_op():
 
 @contextlib.contextmanager
 def grouped_moe_nograd_weight_cache():
-    """Reuse stacked BF16 expert weights across multiple ``no_grad`` passes in one step.
+    """Scope packed BF16 expert weights to one multi-pass forward.
 
-    Scoped strictly to an enclosing ``no_grad`` region (e.g., ``corr_router``
-    auxiliary + teacher passes) and always cleared on exit before any
-    grad-enabled student pass runs. Entries pin both parameter objects and
+    Grad-enabled epilogues can attach the cached packs to the original FP32
+    parameters. Entries pin both parameter objects and
     their underlying ``UntypedStorage`` buffers alongside ``_version`` counters
     and layout/dtype metadata so weight updates, ``.half()``, ``.data =``
     reassignments (including repeated storage-pointer ABA swaps), and parameter
     replacements immediately invalidate the entry. In-place raw ``.data`` value
     writes that bypass PyTorch's version counter without replacing storage are
-    unsupported inside this single-step no-grad scope.
+    unsupported inside this single-forward scope.
     """
     existing = getattr(_NOGRAD_WEIGHT_CACHE_LOCAL, "cache", None)
     if existing is not None:
@@ -170,10 +180,26 @@ def grouped_moe_nograd_weight_cache():
     cache: dict = {}
     _NOGRAD_WEIGHT_CACHE_LOCAL.cache = cache
     try:
-        yield
+        with cache_linear_gelu_weights():
+            yield
     finally:
         cache.clear()
         _NOGRAD_WEIGHT_CACHE_LOCAL.cache = None
+
+
+def reuse_packed_weights_in_student(forward):
+    @functools.wraps(forward)
+    def run(self, x, *args, **kwargs):
+        if not self.training or not x.is_cuda:
+            return forward(self, x, *args, **kwargs)
+        previous = getattr(_HOMOGENEOUS_LOCAL, "step", None)
+        _HOMOGENEOUS_LOCAL.step = {}
+        try:
+            with grouped_moe_nograd_weight_cache():
+                return forward(self, x, *args, **kwargs)
+        finally:
+            _HOMOGENEOUS_LOCAL.step = previous
+    return run
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -192,6 +218,26 @@ def _is_plain_cacheable_tensor(tensor: torch.Tensor) -> bool:
     return _is_plain_non_functional_tensor(tensor) and not tensor.is_inference()
 
 
+class _StackCastExpertWeights(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *weights):
+        first = weights[0]
+        packed = torch.empty((len(weights), *first.shape), dtype=torch.bfloat16, device=first.device)
+        torch._foreach_copy_(packed.unbind(0), weights)
+        ctx.weight_dtype = first.dtype
+        return packed
+
+    @staticmethod
+    def backward(ctx, grad_packed):
+        return grad_packed.to(ctx.weight_dtype).unbind(0)
+
+
+def _pack_expert_biases(experts, has_up_bias, has_down_bias):
+    up = torch.stack([e.up_proj.bias for e in experts]).float() if has_up_bias else None
+    down = torch.stack([e.down_proj.bias for e in experts]).float() if has_down_bias else None
+    return up, down
+
+
 def _get_or_pack_expert_weights(
     experts: nn.ModuleList,
     *,
@@ -200,19 +246,19 @@ def _get_or_pack_expert_weights(
     device: torch.device,
     has_up_bias: bool,
     has_down_bias: bool,
+    detach_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # Short-circuit compiler/JIT checks FIRST before grad/inference/forward-AD/mode probes
     # so torch.compile(fullgraph=True), torch.export, and torch.jit.trace stay graph-break-free.
-    if (
+    use_eager_packing = not (
         (hasattr(torch, "compiler") and torch.compiler.is_compiling())
         or torch.jit.is_tracing()
-        or torch.is_grad_enabled()
-        or torch.is_inference_mode_enabled()
         or torch.autograd.forward_ad._current_level >= 0
         or (_get_current_dispatch_mode is not None and _get_current_dispatch_mode() is not None)
         or (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and bool(_IS_TORCH_FUNCTION_MODE_ENABLED()))
         or (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and bool(_ARE_FUNCTORCH_TRANSFORMS_ACTIVE()))
-    ):
+    )
+    if not use_eager_packing or (torch.is_grad_enabled() and not detach_weights) or torch.is_inference_mode_enabled():
         cache = None
     else:
         cache = getattr(_NOGRAD_WEIGHT_CACHE_LOCAL, "cache", None)
@@ -273,22 +319,32 @@ def _get_or_pack_expert_weights(
                     and all(a is b for a, b in zip(entry[1], param_refs))
                     and entry[3] == param_meta
                 ):
+                    if detach_weights and torch.is_grad_enabled():
+                        up_b, down_b = _pack_expert_biases(experts, has_up_bias, has_down_bias)
+                        return entry[4], entry[5], up_b, down_b
                     return entry[4], entry[5], entry[6], entry[7]
 
-    up_w = torch.stack([e.up_proj.weight for e in experts], dim=0).to(compute_dtype)
-    down_w = torch.stack([e.down_proj.weight for e in experts], dim=0).to(compute_dtype)
-    # Keep bias additions in float32 so IndexBackward accumulates bias gradients
-    # across thousands of tokens in float32 (matching cuBLAS/F.linear precision).
-    up_b = (
-        torch.stack([e.up_proj.bias for e in experts], dim=0).float()
-        if has_up_bias
-        else None
-    )
-    down_b = (
-        torch.stack([e.down_proj.bias for e in experts], dim=0).float()
-        if has_down_bias
-        else None
-    )
+    up_weights = [e.up_proj.weight for e in experts]
+    down_weights = [e.down_proj.weight for e in experts]
+    with torch.set_grad_enabled(torch.is_grad_enabled() and not detach_weights):
+        if (
+            use_eager_packing and compute_dtype == torch.bfloat16
+            and (device.type == "cuda" or _is_triton_interpret())
+            and all(
+                type(weight) in (torch.Tensor, nn.Parameter)
+                and weight.dtype == torch.float32
+                and weight.device == device
+                and weight.layout == torch.strided
+                and not (_IS_FUNCTIONAL_TENSOR is not None and _IS_FUNCTIONAL_TENSOR(weight))
+                for weights in (up_weights, down_weights) for weight in weights
+            )
+        ):
+            up_w = _StackCastExpertWeights.apply(*up_weights)
+            down_w = _StackCastExpertWeights.apply(*down_weights)
+        else:
+            up_w = torch.stack(up_weights, dim=0).to(compute_dtype)
+            down_w = torch.stack(down_weights, dim=0).to(compute_dtype)
+    up_b, down_b = _pack_expert_biases(experts, has_up_bias, has_down_bias)
     up_mat_b = up_w.transpose(-2, -1)
     down_mat_b = down_w.transpose(-2, -1)
     if contiguous_b:
@@ -297,6 +353,7 @@ def _get_or_pack_expert_weights(
 
     if (
         cache is not None
+        and not torch.is_grad_enabled()
         and cache_key is not None
         and param_refs is not None
         and storage_refs is not None
@@ -376,6 +433,8 @@ def clear_capability_cache() -> None:
         _CAPABILITY_CACHE.clear()
     with _RUNTIME_DISPATCH_LOCK:
         _RUNTIME_DISPATCH_STATE.clear()
+    with _SORT_BOUNDARIES_LOCK:
+        _SORT_BOUNDARIES.clear()
     hom_cache = getattr(_HOMOGENEOUS_LOCAL, "cache", None)
     if hom_cache is not None:
         hom_cache.clear()
@@ -431,10 +490,25 @@ def _compute_unpadded_group_offs(
     ``torch.bincount``'s ``aminmax().item()`` GPU-CPU sync). Empty experts have
     ``offs[g] == prev`` (zero length) and ``offs[-1] == sorted_expert_ids.numel()``.
     """
-    boundaries = torch.arange(
-        1, num_experts + 1, device=sorted_expert_ids.device, dtype=sorted_expert_ids.dtype
-    )
-    return torch.searchsorted(sorted_expert_ids, boundaries).to(torch.int32)
+    device, dtype = sorted_expert_ids.device, sorted_expert_ids.dtype
+    if (
+        device.type == "cuda" and _is_plain_cacheable_tensor(sorted_expert_ids)
+        and not torch.is_inference_mode_enabled() and not torch.jit.is_tracing()
+        and not (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and _ARE_FUNCTORCH_TRANSFORMS_ACTIVE())
+        and not (_get_current_dispatch_mode is not None and _get_current_dispatch_mode() is not None)
+        and not (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and _IS_TORCH_FUNCTION_MODE_ENABLED())
+    ):
+        # Cache only the contents of an arange, which are independent of the batch.
+        stream = torch.cuda.current_stream(device).cuda_stream
+        key = (device, dtype, num_experts, stream)
+        with _SORT_BOUNDARIES_LOCK:
+            boundaries = _SORT_BOUNDARIES.get(key)
+            if boundaries is None:
+                boundaries = _SORT_BOUNDARIES[key] = torch.arange(1, num_experts + 1, device=device, dtype=dtype)
+    else:
+        boundaries = torch.arange(1, num_experts + 1, device=device, dtype=dtype)
+    return torch.searchsorted(sorted_expert_ids, boundaries, out_int32=True)
+
 
 
 def _compute_padded_group_layout(
@@ -442,6 +516,8 @@ def _compute_padded_group_layout(
     num_experts: int,
     m_total: int,
     align: int,
+    *,
+    raw_ends: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Compute zero-sync padded destination indices and int32 cumulative ``offs``.
 
@@ -450,26 +526,25 @@ def _compute_padded_group_layout(
     Every expert group is padded to a non-empty multiple of ``align`` and
     ``offs[-1] == m_cap`` holds identically.
     """
-    device = sorted_expert_ids.device
-    boundaries = torch.arange(1, num_experts + 1, device=device, dtype=sorted_expert_ids.dtype)
-    raw_ends = torch.searchsorted(sorted_expert_ids, boundaries)
-    raw_starts = F.pad(raw_ends[:-1], (1, 0)) if num_experts > 1 else raw_ends.new_zeros(1)
-    counts = raw_ends - raw_starts
-
-    padded_counts = torch.clamp(((counts + (align - 1)) // align) * align, min=align)
-    m_cap = ((m_total + num_experts * align + align - 1) // align) * align
-    pad_ends = torch.cumsum(padded_counts, dim=0)
-    pad_starts = pad_ends - padded_counts
-
-    sorted_pos = torch.arange(m_total, device=device, dtype=torch.long)
-    dst_pos = sorted_pos - raw_starts[sorted_expert_ids] + pad_starts[sorted_expert_ids]
-
-    offs = pad_ends.to(torch.int32)
-    if num_experts == 1:
-        offs = torch.full((1,), m_cap, device=device, dtype=torch.int32)
-    else:
-        offs = torch.cat([offs[:-1], offs.new_full((1,), m_cap)])
+    if raw_ends is None:
+        raw_ends = _compute_unpadded_group_offs(sorted_expert_ids, num_experts)
+    raw_ends = raw_ends.long()
+    offs, m_cap = _padded_offs(raw_ends, num_experts, m_total, align)
+    raw_start = F.pad(raw_ends[:-1], (1, 0))
+    pad_start = F.pad(offs[:-1].long(), (1, 0))
+    slots = sorted_expert_ids.long()
+    dst_pos = torch.arange(m_total, device=slots.device) - raw_start[slots] + pad_start[slots]
     return dst_pos, offs, m_cap
+
+
+def _padded_offs(raw_ends, experts, m_total, align):
+    raw_starts = F.pad(raw_ends[:-1], (1, 0))
+    counts = raw_ends - raw_starts
+    padded = ((counts + align - 1) // align * align).clamp_min(align)
+    cap = (m_total + experts * align + align - 1) // align * align
+    offs = torch.cumsum(padded, dim=0, dtype=torch.int32)
+    return torch.cat((offs[:-1], offs.new_full((1,), cap))), cap
+
 
 
 def _build_probe_reference(
@@ -823,6 +898,28 @@ def _has_hooks(module: nn.Module) -> bool:
 
 def experts_are_homogeneous_moe_mlp(experts: nn.ModuleList, device: torch.device) -> bool:
     """Return True iff every expert is a plain, hook-free, identically shaped ``MoeMLP``."""
+    scoped = getattr(_HOMOGENEOUS_LOCAL, "step", None)
+    if scoped is None or type(experts) is not nn.ModuleList:
+        return _validate_homogeneous_experts(experts, device)
+    submodules = []
+    for expert in experts:
+        up, down = getattr(expert, "up_proj", None), getattr(expert, "down_proj", None)
+        activation = getattr(expert, "act_fn", None)
+        submodules.append((
+            expert, up, down, activation, getattr(activation, "approximate", None),
+            getattr(up, "bias", None) is None, getattr(down, "bias", None) is None,
+            "forward" in getattr(activation, "__dict__", {}),
+        ))
+    key = (device, torch.utils.hooks.RemovableHandle.next_id, tuple(submodules))
+    if scoped.get(experts) == key:
+        return True
+    eligible = _validate_homogeneous_experts(experts, device)
+    if eligible:
+        scoped[experts] = key
+    return eligible
+
+
+def _validate_homogeneous_experts(experts: nn.ModuleList, device: torch.device) -> bool:
     # Bypass WeakKeyDictionary caching during graph capture / tracing so fullgraph compile
     # and strict export fall through cleanly to the pure-Python eligibility check.
     is_plain_module_list = (
@@ -888,6 +985,7 @@ def experts_are_homogeneous_moe_mlp(experts: nn.ModuleList, device: torch.device
                                 or act._forward_pre_hooks
                                 or act._backward_hooks
                                 or act._backward_pre_hooks
+                                or "forward" in act.__dict__
                             )
                         )
                     ):
@@ -962,7 +1060,9 @@ def experts_are_homogeneous_moe_mlp(experts: nn.ModuleList, device: torch.device
         act = expert.act_fn
         if not isinstance(up, nn.Linear) or not isinstance(down, nn.Linear):
             return False
-        if _has_hooks(up) or _has_hooks(down) or _has_hooks(act):
+        if _has_hooks(up) or _has_hooks(down) or _has_hooks(act) or (
+            isinstance(act, nn.Module) and "forward" in act.__dict__
+        ):
             return False
         up_b = up.bias
         down_b = down.bias
@@ -1018,6 +1118,27 @@ def _is_bf16_active(hidden_states: torch.Tensor) -> bool:
     return False
 
 
+class _SortMoeRows(torch.autograd.Function):
+    """Sort unique route slots, even when several slots point to one token."""
+
+    @staticmethod
+    def forward(ctx, x, order, repeats, dtype):
+        ctx.save_for_backward(order)
+        ctx.repeats = repeats
+        ctx.input_shape = x.shape
+        ctx.input_dtype = x.dtype
+        indices = order if repeats == 1 else order // repeats
+        return x.index_select(0, indices).to(dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (order,) = ctx.saved_tensors
+        grad = _unpermute_rows(grad.to(ctx.input_dtype), order)
+        if ctx.repeats != 1:
+            grad = grad.reshape(ctx.input_shape[0], ctx.repeats, *ctx.input_shape[1:]).sum(dim=1)
+        return grad, None, None, None
+
+
 def can_use_grouped_gemm(
     experts: nn.ModuleList,
     hidden_states: torch.Tensor,
@@ -1033,7 +1154,11 @@ def can_use_grouped_gemm(
     if not _is_bf16_active(hidden_states):
         _record_runtime_dispatch(hidden_states.device, "fp32")
         return False, None
-    if not experts_are_homogeneous_moe_mlp(experts, hidden_states.device):
+    if (
+        nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks or nn.modules.module._global_backward_pre_hooks
+        or not experts_are_homogeneous_moe_mlp(experts, hidden_states.device)
+    ):
         _record_runtime_dispatch(hidden_states.device, "fallback")
         return False, None
     cap = probe_grouped_mm_support(hidden_states.device)
@@ -1057,6 +1182,11 @@ def grouped_moe_mlp_forward(
     align: int = GROUP_ALIGN,
     requires_padding: bool = True,
     compute_dtype: torch.dtype = torch.bfloat16,
+    projected_input=None,
+    shared_output=None,
+    residual=None,
+    residual_gate=None,
+    routing_layout=None,
 ) -> torch.Tensor:
     """Execute homogeneous ``MoeMLP`` experts via two fused grouped GEMMs.
 
@@ -1077,28 +1207,65 @@ def grouped_moe_mlp_forward(
 
     flat_expert_ids = flat_indices.reshape(-1)
     flat_gate_weights = flat_weights.reshape(-1)
-    sorted_expert_ids, order = torch.sort(flat_expert_ids)
-    if top_k == 1:
-        sorted_token_ids = order
-    else:
-        flat_token_ids = torch.arange(total_tokens, device=device).repeat_interleave(top_k)
-        sorted_token_ids = flat_token_ids[order]
-    sorted_weights = flat_gate_weights[order]
-
-    # Pure-GPU zero-sync group offsets (uses searchsorted, never CUDA bincount).
-    if requires_padding:
-        dst_pos, offs, m_cap = _compute_padded_group_layout(
-            sorted_expert_ids, num_experts, m_total, align
-        )
-    else:
-        dst_pos = None
-        m_cap = m_total
-        offs = _compute_unpadded_group_offs(sorted_expert_ids, num_experts)
-
     has_up_bias = experts[0].up_proj.bias is not None
     has_down_bias = experts[0].down_proj.bias is not None
     act_fn = experts[0].act_fn
     intermediate_size = experts[0].up_proj.weight.shape[0]
+    use_triton_epilogue = (
+        is_triton_available()
+        and (device.type == "cuda" or _is_triton_interpret())
+        and os.environ.get("PROMOE_TRITON_FUSED_MOE_EPILOGUE", "1").strip() != "0"
+        and compute_dtype in (torch.bfloat16, torch.float16)
+        and 0 < hidden_dim <= 4096 and intermediate_size > 0
+        and type(act_fn) is nn.GELU and act_fn.approximate == "tanh"
+        and "forward" not in act_fn.__dict__ and not _has_hooks(act_fn)
+        and not nn.modules.module._global_forward_hooks
+        and not nn.modules.module._global_forward_pre_hooks
+        and not torch.jit.is_tracing()
+        and torch.autograd.forward_ad._current_level < 0
+        and not (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and _ARE_FUNCTORCH_TRANSFORMS_ACTIVE())
+        and not (_get_current_dispatch_mode is not None and _get_current_dispatch_mode() is not None)
+        and not (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and _IS_TORCH_FUNCTION_MODE_ENABLED())
+        and all(_is_plain_non_functional_tensor(t) for t in (flat_input, flat_weights, flat_indices))
+    )
+    fused_epilogue = use_triton_epilogue and not requires_padding and grouped_mm_fn in (
+        triton_grouped_mm_unchecked, triton_grouped_mm,
+    )
+    padded_bridge = use_triton_epilogue and requires_padding and align == GROUP_ALIGN and (
+        grouped_mm_fn is _get_grouped_mm_op() or _is_triton_interpret()
+    )
+    if use_triton_epilogue:
+        id_dtype = torch.uint8 if num_experts <= 255 else torch.int16 if num_experts <= 32767 else torch.int32
+        flat_expert_ids = flat_expert_ids.to(id_dtype)
+    sorted_expert_ids, order = torch.sort(flat_expert_ids)
+    raw_offs = _compute_unpadded_group_offs(sorted_expert_ids, num_experts)
+    if routing_layout is not None:
+        routing_layout.append((order, raw_offs))
+    if padded_bridge:
+        offs, m_cap = _padded_offs(raw_offs, num_experts, m_total, align)
+    elif requires_padding:
+        dst_pos, offs, m_cap = _compute_padded_group_layout(
+            sorted_expert_ids, num_experts, m_total, align, raw_ends=raw_offs,
+        )
+    else:
+        offs = raw_offs
+    if not (fused_epilogue or padded_bridge):
+        sorted_expert_ids = sorted_expert_ids.long()
+    fuse_merge = top_k == 1 and (fused_epilogue or padded_bridge)
+    fuse_residual = fuse_merge and residual is not None and not torch.is_grad_enabled()
+    shared = shared_output.contiguous().view(-1, hidden_dim) if fuse_merge and shared_output is not None else None
+    residual_flat = residual.contiguous().view(-1, hidden_dim) if fuse_residual else None
+    gate = residual_gate.contiguous() if fuse_residual else None
+
+    def finish(output):
+        if top_k != 1:
+            output = output.view(total_tokens, top_k, hidden_dim).sum(dim=1)
+        if shared_output is not None and not fuse_merge:
+            output = output + shared_output.reshape_as(output)
+        if residual is not None and not fuse_residual:
+            output = fused_gated_residual_add(residual, residual_gate, output.view_as(residual)).reshape_as(output)
+        return output
+
     # Short-circuit compile/JIT before grad/mode probes so compile, export, check_trace=True,
     # Tensor wrapper subclasses, and raw functional tensors use consistent out-of-place ops.
     no_grad_epilogue = (
@@ -1113,6 +1280,13 @@ def grouped_moe_mlp_forward(
         and _is_plain_non_functional_tensor(flat_indices)
     )
 
+    original_up = original_down = ()
+    if (fused_epilogue or (padded_bridge and device.type == "cuda")) and torch.is_grad_enabled():
+        up_parameters = tuple(e.up_proj.weight for e in experts)
+        down_parameters = tuple(e.down_proj.weight for e in experts)
+        if all(type(p) is nn.Parameter and p.dtype == torch.float32 for p in (*up_parameters, *down_parameters)):
+            original_up, original_down = up_parameters, down_parameters
+
     # Run grouped GEMMs explicitly in compute_dtype with autocast disabled to avoid
     # PyTorch _grouped_mm autocast dtype-mismatch issues (PyTorch #174763).
     with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -1123,7 +1297,29 @@ def grouped_moe_mlp_forward(
             device=device,
             has_up_bias=has_up_bias,
             has_down_bias=has_down_bias,
+            **({"detach_weights": True} if original_up else {}),
         )
+        if fused_epilogue or padded_bridge:
+            source = flat_input if projected_input is None or top_k != 1 else projected_input
+            sorted_weights = _SortMoeRows.apply(flat_gate_weights, order, 1, torch.float32)
+            if fused_epilogue:
+                sorted_x = gather_cast_expert_rows(source, order, top_k, compute_dtype)
+                h = triton_moe_up(sorted_x, up_mat_b, up_b, offs, original_weights=original_up)
+                output = triton_moe_down(
+                    h, down_mat_b, down_b, sorted_weights, order, offs, original_weights=original_down,
+                    shared=shared, residual=residual_flat, residual_gate=gate,
+                )
+            else:
+                sorted_x = gather_cast_expert_rows(source, order, top_k, compute_dtype,
+                                                   raw=raw_offs, pad=offs, padded_rows=m_cap)
+                h = project_padded_experts(grouped_mm_fn, sorted_x, up_mat_b, offs, pass_out_dtype, original_up)
+                h = padded_bias_gelu(h, up_b, raw_offs, offs, m_total)
+                y = project_padded_experts(grouped_mm_fn, h, down_mat_b, offs, pass_out_dtype, original_down)
+                output = unpad_bias_weight_unpermute(
+                    y, down_b, sorted_weights, order, raw_offs, offs, shared=shared, residual=residual_flat, gate=gate,
+                )
+            return finish(output)
+
         if no_grad_epilogue and not (
             _is_plain_non_functional_tensor(up_mat_b)
             and _is_plain_non_functional_tensor(down_mat_b)
@@ -1132,7 +1328,7 @@ def grouped_moe_mlp_forward(
         ):
             no_grad_epilogue = False
 
-        sorted_x = flat_input[sorted_token_ids].to(compute_dtype)
+        sorted_x = flat_input[order if top_k == 1 else order // top_k].to(compute_dtype)
         if requires_padding:
             mm_in_up = torch.zeros((m_cap, hidden_dim), device=device, dtype=compute_dtype).index_put(
                 (dst_pos,), sorted_x
@@ -1170,6 +1366,7 @@ def grouped_moe_mlp_forward(
             else:
                 y_real = y_real + down_b[sorted_expert_ids]
 
+    sorted_weights = flat_gate_weights[order]
     if no_grad_epilogue and y_real is not y and _is_plain_non_functional_tensor(y_real):
         y_real.mul_(sorted_weights.float().unsqueeze(1))
         weighted_output = y_real
@@ -1178,6 +1375,4 @@ def grouped_moe_mlp_forward(
     # Unpermute via 1-to-1 permutation ``order`` (zero atomic races, zero wasted
     # zero-fill/clone) and reduce across top_k in deterministic order.
     unsorted_output = _unpermute_rows(weighted_output, order)
-    if top_k == 1:
-        return unsorted_output
-    return unsorted_output.view(total_tokens, top_k, hidden_dim).sum(dim=1)
+    return finish(unsorted_output)

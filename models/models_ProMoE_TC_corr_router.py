@@ -136,14 +136,22 @@ from .models_ProMoE_TC import (
     _select_all_batch,
     _select_batch,
     _tensor_version,
+    moe_ffn_forward,
     build_all_cond_label_partition,
     build_contiguous_split_label_partition,
     build_label_partition,
     build_label_partition_from_tensors,
 )
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
-from .moe_grouped_gemm import grouped_moe_nograd_weight_cache
-from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
+from .models_ProMoE_TC_clean_route import independent_teacher_tail
+from .moe_grouped_gemm import grouped_moe_nograd_weight_cache, reuse_packed_weights_in_student
+from .modules import (
+    Attention, FinalLayer, LabelEmbedder, Mlp, MoeMLP, TimestepEmbedder, adaln_modulate,
+    get_2d_sincos_pos_embed, has_forward_hooks, has_module_hooks, modulation_from_condition, precompute_modulation_silu,
+)
+from .triton_dit_kernels import fused_gated_residual_add
+from .triton_dit_kernels import _usable as _can_use_triton_ops
+from .triton_router_ops import fused_corrector_silu
 
 try:
     from torch.utils._python_dispatch import _get_current_dispatch_mode
@@ -156,6 +164,31 @@ _IS_TORCH_FUNCTION_MODE_ENABLED = getattr(torch._C, "_is_torch_function_mode_ena
 
 _SKIP_INTERVAL_CACHE_LOCK = threading.Lock()
 _SKIP_INTERVAL_CACHE: dict[tuple[tuple[int, ...], torch.device], torch.Tensor] = {}
+_REFERENCE_INDEX_LOCAL = threading.local()
+
+
+def _upload_reference_indices(indices, device):
+    if device.type != "cuda":
+        return torch.tensor(indices, device=device, dtype=torch.long)
+    slots = getattr(_REFERENCE_INDEX_LOCAL, "slots", None)
+    if slots is None:
+        slots = _REFERENCE_INDEX_LOCAL.slots = {}
+    buffer, finished = slots.get(device, (None, None))
+    count = len(indices)
+    if finished is not None and not finished.query():
+        # The preceding DMA may still be reading the cached buffer.
+        buffer = torch.empty(count, dtype=torch.long, pin_memory=True)
+        finished = None
+    elif buffer is None or buffer.numel() < count:
+        buffer = torch.empty(count, dtype=torch.long, pin_memory=True)
+        finished = torch.cuda.Event()
+        slots[device] = buffer, finished
+    buffer = buffer[:count]
+    buffer.copy_(torch.tensor(indices, dtype=torch.long))
+    result = buffer.to(device, non_blocking=True)
+    if finished is not None:
+        finished.record(torch.cuda.current_stream(device))
+    return result
 
 
 def _get_skip_interval_gaps(
@@ -534,7 +567,8 @@ class RoutingCorrector(nn.Module):
         """The per-sample part of the hidden layer, (N, hidden_dim)."""
         return self.condition_proj(condition) + self.reference_sigma_proj(reference_sigma_embed)
 
-    def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None, *, return_gate=False):
+    def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None, *,
+                return_gate=False, tokens_per_image=None):
         if return_gate and self.gate_out is None:
             raise ValueError("return_gate requires use_gate_head=True")
         # Mask the entire input, including reference positional information.
@@ -544,12 +578,33 @@ class RoutingCorrector(nn.Module):
             reference_embed = torch.zeros_like(reference_embed)
         if not self.use_score_input:
             scores = torch.zeros_like(scores)
-        hidden = self.reference_proj(reference_embed) + self.score_proj(scores) + sample_hidden
+        ref_out = self.reference_proj(reference_embed)
+        score_out = self.score_proj(scores)
+        token_out = None
         if self.token_proj is not None:
             if hidden_tokens is None:
                 raise ValueError("use_token_input requires hidden_tokens")
-            hidden = hidden + self.token_proj(hidden_tokens)
-        act = F.silu(hidden)
+            token_out = self.token_proj(hidden_tokens)
+        if tokens_per_image is None:
+            hidden = ref_out + score_out + sample_hidden
+            act = F.silu(hidden if token_out is None else hidden + token_out)
+        else:
+            width = ref_out.shape[-1]
+            expanded_shape = (-1, tokens_per_image, width)
+            other = (score_out, sample_hidden) if token_out is None else (score_out, sample_hidden, token_out)
+            if (
+                ref_out.ndim == 2 and ref_out.is_contiguous()
+                and tokens_per_image > 0
+                and sample_hidden.shape == (ref_out.shape[0] // tokens_per_image, width)
+                and score_out.shape == ref_out.shape
+                and (token_out is None or token_out.shape == ref_out.shape)
+                and all(part.is_contiguous() and part.dtype == ref_out.dtype for part in other)
+                and _can_use_triton_ops(ref_out.reshape(expanded_shape), *other)
+            ):
+                act = fused_corrector_silu(ref_out, score_out, sample_hidden, token_out, tokens_per_image)
+            else:
+                hidden = ((ref_out + score_out).reshape(expanded_shape) + sample_hidden[:, None, :]).reshape(-1, width)
+                act = F.silu(hidden if token_out is None else hidden + token_out)
         if self.delta_bound is None and not self.delta_zero_mean:
             delta = self.out(act)
         else:
@@ -695,9 +750,7 @@ class CorrRouterBlockMixin:
                     batch_size, seq_len, self.hidden_size
                 ).index_select(0, partition.cond_image_idx).reshape(-1, self.hidden_size)
             # The conference cosines, operation for operation.
-            input_norm = F.normalize(conditional_tokens, p=2, dim=1)
-            cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
-            cos_sim = input_norm @ cluster_norm.T
+            _, _, cos_sim = self._routing_cosines(conditional_tokens, hidden_states, labels)
             use_decoupled_gate = self.gate_score_source == "decoupled"
             gate_delta = None
             corr_gate_delta = None
@@ -789,9 +842,9 @@ class CorrRouterBlockMixin:
                 router_weights[partition.uncond_image_idx, :, 0] = 1.0
                 expert_indices[partition.uncond_image_idx] = self.num_experts - 1
                 num_cond = int(partition.cond_image_idx.shape[0])
-                router_weights[partition.cond_image_idx] = gate_scores.to(router_weights.dtype).view(
-                    num_cond, seq_len, self.top_k
-                )
+                selected_weights = gate_scores.to(router_weights.dtype)
+                self._save_routing_choices(topk_idx, selected_weights)
+                router_weights[partition.cond_image_idx] = selected_weights.view(num_cond, seq_len, self.top_k)
                 expert_indices[partition.cond_image_idx] = topk_idx.view(num_cond, seq_len, self.top_k)
             if self._corr_record:
                 sample_index = partition.cond_image_idx.repeat_interleave(seq_len)
@@ -851,33 +904,39 @@ class CorrRouterBlockMixin:
         return_gate=False,
     ):
         sample_hidden = self.corrector.sample_hidden(context["condition"], context["reference_sigma_embed"])
+        standard_corrector = type(self.corrector) is RoutingCorrector and "forward" not in self.corrector.__dict__
+        prestaged = context.get("conditional_reference")
+        if prestaged is not None and (
+            not standard_corrector or has_module_hooks(self.corrector) or has_module_hooks(self.corrector.reference_proj)
+        ):
+            prestaged = None
         if all_cond:
-            reference_embed = context["reference_embed"].reshape(-1, self.hidden_size)
+            reference_embed = (
+                prestaged[1] if prestaged is not None and prestaged[0] is None
+                else context["reference_embed"].reshape(-1, self.hidden_size)
+            )
             sample_hidden_cond = sample_hidden
         else:
-            reference_embed = context["reference_embed"].index_select(0, cond_image_idx).reshape(-1, self.hidden_size)
-            sample_hidden_cond = sample_hidden.index_select(0, cond_image_idx)
-        # Expanding image-level hidden states directly avoids token index allocation
-        # and uses SumBackward0 instead of sequential BF16 IndexBackward0 accumulation
-        # (matching exact FP32 backward gradients far more accurately under BF16 autocast).
-        sample_hidden_tokens = (
-            sample_hidden_cond.unsqueeze(1)
-            .expand(-1, seq_len, -1)
-            .reshape(-1, sample_hidden_cond.shape[-1])
-        )
-        if return_gate:
-            return self.corrector(
-                reference_embed,
-                cos_sim.detach(),
-                sample_hidden_tokens,
-                hidden_tokens=context.get("hidden_tokens"),
-                return_gate=True,
+            reference_embed = (
+                prestaged[1] if prestaged is not None and prestaged[0] is cond_image_idx
+                else context["reference_embed"].index_select(0, cond_image_idx).reshape(-1, self.hidden_size)
             )
+            sample_hidden_cond = sample_hidden.index_select(0, cond_image_idx)
+        kwargs = {}
+        if standard_corrector and not has_module_hooks(self.corrector):
+            kwargs["tokens_per_image"] = seq_len
+        else:
+            sample_hidden_cond = sample_hidden_cond[:, None, :].expand(-1, seq_len, -1).reshape(
+                -1, sample_hidden_cond.shape[-1]
+            )
+        if return_gate:
+            kwargs["return_gate"] = True
         return self.corrector(
             reference_embed,
             cos_sim.detach(),
-            sample_hidden_tokens,
+            sample_hidden_cond,
             hidden_tokens=context.get("hidden_tokens"),
+            **kwargs,
         )
 
     @torch.no_grad()
@@ -958,15 +1017,17 @@ class DiTBlock(nn.Module):
             nn.Linear(hidden_size, 6 * hidden_size, bias=True)
         )
 
-    def forward(self, x, c, label):
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
-        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
+    def forward(self, x, c, label, *, teacher_only=False, c_silu=None, teacher_prefix=False):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation_from_condition(
+            self.adaLN_modulation, c, c_silu
+        ).chunk(6, dim=1)
+        attn_input = adaln_modulate(self.norm1, x, shift_msa, scale_msa, linear_consumer=self.attn)
+        x = fused_gated_residual_add(x, gate_msa, self.attn(attn_input))
         if self.use_moe:
-            x_mlp, aux_loss = self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp), label)
-            if aux_loss is not None:
-                x_mlp = AddAuxiliaryLoss.apply(x_mlp, aux_loss)
-            return x + gate_mlp.unsqueeze(1) * x_mlp
-        return x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+            return moe_ffn_forward(self.mlp, self.norm2, x, shift_mlp, scale_mlp, gate_mlp, label,
+                                   teacher_only=teacher_only, teacher_prefix=teacher_prefix)
+        mlp_input = adaln_modulate(self.norm2, x, shift_mlp, scale_mlp, linear_consumer=self.mlp)
+        return fused_gated_residual_add(x, gate_mlp, self.mlp(mlp_input))
 
 
 class DiT(nn.Module):
@@ -1125,7 +1186,7 @@ class DiT(nn.Module):
         assert h * w == x.shape[1]
 
         x = x.reshape(shape=(x.shape[0], h, w, p, p, c))
-        x = torch.einsum('nhwpqc->nchpwq', x)
+        x = x.permute(0, 5, 1, 3, 2, 4).contiguous()
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
@@ -1143,7 +1204,7 @@ class DiT(nn.Module):
         """The predicted velocity (the first ``in_channels`` output channels), shaped like ``like``."""
         return output[:, : self.in_channels].reshape(like.shape)
 
-    def _corr_context(self, reference, c, timestep=None):
+    def _corr_context(self, reference, c, timestep=None, *, partition=None):
         reference_x0, reference_sigma, has_reference, sample_sigma = reference
         is_null_reference = torch.zeros_like(has_reference, dtype=torch.bool)
         if reference_x0.dim() != 4:
@@ -1182,7 +1243,7 @@ class DiT(nn.Module):
                 (delta_sigma, u / math.log(NUM_TRAIN_TIMESTEPS + 1.0)), dim=1
             )
             reference_sigma_embed = torch.cat((positional, normalized), dim=1).to(dtype=c.dtype).detach()
-        return {
+        context = {
             "reference_embed": reference_embed,
             "condition": c.detach(),
             "reference_sigma_embed": reference_sigma_embed,
@@ -1190,6 +1251,23 @@ class DiT(nn.Module):
             "is_null_reference": is_null_reference,
             "sample_sigma": sample_sigma,
         }
+        if (
+            partition is not None and partition.has_cond and self.corr_ref_dwconv is None
+            and reference_embed.is_cuda and torch.is_autocast_enabled("cuda")
+            and all(
+                type(block.corrector) is RoutingCorrector
+                and "forward" not in block.corrector.__dict__
+                and not has_forward_hooks(block.corrector)
+                and not has_forward_hooks(block.corrector.reference_proj)
+                for block in self.moe_blocks()
+            )
+        ):
+            indices = None if partition.all_cond else partition.cond_image_idx
+            selected = reference_embed if indices is None else reference_embed.index_select(0, indices)
+            context["conditional_reference"] = (
+                indices, selected.flatten(0, 1).to(torch.get_autocast_dtype("cuda"))
+            )
+        return context
 
     @contextlib.contextmanager
     def _use_label_partition(self, partition):
@@ -1291,7 +1369,7 @@ class DiT(nn.Module):
         context = None
         if reference is not None:
             if corrector_batch_limit is None:
-                context = self._corr_context(reference, c, timestep)
+                context = self._corr_context(reference, c, timestep, partition=partition)
             else:
                 context = self._corr_context(reference, c[:corrector_batch_limit], timestep[:corrector_batch_limit])
                 context["corrector_batch_limit"] = corrector_batch_limit
@@ -1313,14 +1391,32 @@ class DiT(nn.Module):
             )
             for block in blocks
         ]
+        teacher_tail = independent_teacher_tail(self.blocks, final_layer) if context is None else None
         try:
             for block in blocks:
                 block.set_label_partition(partition)
                 block._skip_contrastive_loss = skip_contrastive
                 block._zero_sync_contrastive = True
                 block.set_corr_context(context, record=record)
+            c_silu = precompute_modulation_silu(c)
             for block in self.blocks:
-                x = block(x, c, labels)                 # (N, T, D)
+                standard_block = getattr(block.forward, "__func__", None) is DiTBlock.forward
+                kwargs = {"c_silu": c_silu} if (
+                    c_silu is not None and standard_block and not has_forward_hooks(block)
+                ) else {}
+                if block is teacher_tail and standard_block:
+                    block(x, c, labels, teacher_only=True, **kwargs)
+                    break
+                if (
+                    x.is_cuda and standard_block and output_batch_limit is not None
+                    and block is self.blocks[-1] and block.use_moe
+                    and not torch.is_grad_enabled() and not has_forward_hooks(block)
+                    and getattr(block.mlp, "_phase", None) == "teacher"
+                    and getattr(block.mlp, "_teacher_batch_offset", 0) == output_batch_limit
+                    and not any(has_forward_hooks(module) for module in block.mlp.modules())
+                ):
+                    kwargs["teacher_prefix"] = True
+                x = block(x, c, labels, **kwargs)
         finally:
             for block, (prev_partition, prev_skip, prev_zero_sync, prev_ctx, prev_rec, prev_delta) in zip(blocks, prev_state):
                 block.set_label_partition(prev_partition)
@@ -1455,7 +1551,7 @@ class DiT(nn.Module):
                 _stage("null_ref", null_ref_ids)
 
         packed_dev = (
-            torch.tensor(packed_host, device=device, dtype=torch.long)
+            _upload_reference_indices(packed_host, device)
             if packed_host
             else None
         )
@@ -1787,6 +1883,7 @@ class DiT(nn.Module):
             raise ValueError("corr_reference_x0 / corr_reference_sigma do not match the batch")
         return reference_x0, reference_sigma, torch.ones(batch, dtype=torch.bool, device=x.device), None
 
+    @reuse_packed_weights_in_student
     def forward(self, x, timestep, context, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, corr_router_z=None, corr_router_noise=None,
                 corr_skip_no_ref_corrector=False, record_diagnostics=True,

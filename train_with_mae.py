@@ -1,5 +1,8 @@
 import os
 import os.path as osp
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
@@ -17,7 +20,6 @@ from PIL import Image
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
 from einops import rearrange
-from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 import colorlog
 import glob
 import yaml
@@ -26,10 +28,9 @@ from torch.utils.tensorboard import SummaryWriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from torch.nn.parallel import DistributedDataParallel
 from collections import OrderedDict
-from utils import deep_update, find_free_port, load_vae
+from utils import deep_update, find_free_port, load_vae, training_ddp_kwargs
+from utils import configure_training_threads, init_training_loader_worker, sample_preencoded_latents, training_loss_scalars
 from torch.nn.utils import clip_grad_norm_
-
-os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
 
 from config import cfg
 from models.auxiliary_loss import backward_with_auxiliary_loss
@@ -195,23 +196,21 @@ def setup_logging(output_dir, rank):
 
 
 def format_loss_log(epoch, step, loss_dict):
+    values = training_loss_scalars(loss_dict)
     parts = [f"epoch {epoch}-step {step}"]
-    for name, value in loss_dict.items():
-        if name in {"loss", "total_loss"} or not torch.is_tensor(value):
-            continue
-        parts.append(f"{name}: {value.item():.4f}")
-    if "total_loss" in loss_dict and torch.is_tensor(loss_dict["total_loss"]):
-        parts.append(f"total_loss: {loss_dict['total_loss'].item():.4f}")
+    parts.extend(f"{name}: {value:.4f}" for name, value in values.items() if name not in {"loss", "total_loss"})
+    if "total_loss" in values:
+        parts.append(f"total_loss: {values['total_loss']:.4f}")
     return " ".join(parts)
 
 
 def write_loss_dict_to_tensorboard(writer, loss_dict, step):
-    if "total_loss" in loss_dict and torch.is_tensor(loss_dict["total_loss"]):
-        writer.add_scalar('Loss/train', loss_dict["total_loss"].item(), step)
-    for name, value in loss_dict.items():
-        if name == "loss" or not torch.is_tensor(value):
-            continue
-        writer.add_scalar(f'Loss/{name}', value.item(), step)
+    values = training_loss_scalars(loss_dict)
+    if "total_loss" in values:
+        writer.add_scalar('Loss/train', values["total_loss"], step)
+    for name, value in values.items():
+        if name != "loss":
+            writer.add_scalar(f'Loss/{name}', value, step)
 
 
 def accumulate_loss_dict(running_loss_dict, loss_dict):
@@ -410,6 +409,7 @@ def main(**kwargs):
 
 
 def worker(gpu, cfg):
+    configure_training_threads(cfg.world_size)
     cfg.gpu = gpu
     cfg.rank = cfg.pmi_rank * cfg.gpus_per_machine + gpu
     print(f"Rank {cfg.rank} is working on GPU {gpu}")
@@ -469,6 +469,7 @@ def worker(gpu, cfg):
         sampler=distributed_sampler,
         shuffle=False,
         num_workers=cfg.img_num_workers,
+        worker_init_fn=init_training_loader_worker,
         pin_memory=True,
         prefetch_factor=cfg.prefetch_factor,
         persistent_workers=True
@@ -526,7 +527,7 @@ def worker(gpu, cfg):
     else:
         step = 0
 
-    model = DistributedDataParallel(model, device_ids=[gpu])
+    model = DistributedDataParallel(model, device_ids=[gpu], **training_ddp_kwargs())
 
     model.train()
     model_ema.eval()
@@ -584,8 +585,7 @@ def worker(gpu, cfg):
 
         ################################# VAE preprocess
         if cfg.use_pre_latents:
-            posterior = DiagonalGaussianDistribution(rank_img_z)
-            rank_img_z = posterior.sample().mul_(0.18215)
+            rank_img_z = sample_preencoded_latents(rank_img_z).mul_(0.18215)
             rank_img_z = rearrange(rank_img_z, "B C H W -> B C 1 H W") # [B, 4, 1, 32, 32] img 256x256
         else:
             rank_images = rearrange(rank_images, "B C 1 H W -> B C H W")
@@ -652,6 +652,7 @@ def worker(gpu, cfg):
 
         logged_loss_dict = average_loss_dict(accum_loss_dict, accum_steps)
         if step % cfg.log_interval == 0:
+            logged_loss_dict = training_loss_scalars(logged_loss_dict)
             logging.info(format_loss_log(epoch, step, logged_loss_dict))
         if cfg.rank == 0:
             write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)

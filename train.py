@@ -1,5 +1,8 @@
 import os
 import os.path as osp
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
@@ -17,7 +20,6 @@ from torchvision import transforms
 from torchvision.datasets import ImageFolder
 from einops import rearrange
 from diffusers.models import AutoencoderKL
-from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 import colorlog
 import glob
 import yaml
@@ -35,6 +37,8 @@ import sys
 import uuid
 import socket
 import time
+import threading
+import weakref
 from pathlib import Path
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.tensorboard.writer import FileWriter
@@ -43,14 +47,13 @@ from tensorboard.summary.writer.event_file_writer import EventFileWriter, _Async
 from tensorboard.summary.writer.record_writer import RecordWriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from torch.nn.parallel import DistributedDataParallel
-from utils import deep_update, find_free_port, load_vae
+from utils import deep_update, find_free_port, load_vae, training_ddp_kwargs
+from utils import configure_training_threads, init_training_loader_worker, sample_preencoded_latents, training_loss_scalars
 from torch.nn.utils import clip_grad_norm_
 from research_on_expert_learning_signal_balance.git_provenance import (
     repository_state,
     verify_worktree_source_manifest,
 )
-
-os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
 
 from config import cfg
 from hw_monitor import (
@@ -917,41 +920,120 @@ class SeededImageFolder(ImageFolder):
             return super().__getitem__(sample_index)
 
 
-@torch.no_grad()
-def update_ema(ema_model, model, decay=0.9999):
+_EMA_GROUPS = weakref.WeakKeyDictionary()
+_EMA_GROUPS_LOCK = threading.Lock()
+
+
+def _ema_layout(model):
+    """Capture registered slots once, including aliases and empty slots."""
+    return tuple(
+        (
+            weakref.ref(module),
+            tuple((name, weakref.ref(child) if child is not None else None)
+                  for name, child in module._modules.items()),
+            tuple(
+                tuple((name, tensor, tensor.device, tensor.dtype, tensor.layout)
+                      if tensor is not None else (name, None, None, None, None)
+                      for name, tensor in registry.items())
+                for registry in (module._parameters, module._buffers)
+            ),
+        )
+        for module in model.modules()
+    )
+
+
+def _ema_layout_matches(layout):
+    for module_ref, children, slots in layout:
+        module = module_ref()
+        if module is None or len(module._modules) != len(children):
+            return False
+        for (name, child), (expected_name, child_ref) in zip(module._modules.items(), children):
+            if name != expected_name or child is not (child_ref() if child_ref is not None else None):
+                return False
+        for registry, expected_slots in zip((module._parameters, module._buffers), slots):
+            if len(registry) != len(expected_slots):
+                return False
+            for (name, tensor), (key, original, device, dtype, layout_kind) in zip(
+                registry.items(), expected_slots
+            ):
+                if name != key or tensor is not original:
+                    return False
+                if tensor is not None and (
+                    tensor.device != device or tensor.dtype != dtype or tensor.layout != layout_kind
+                ):
+                    return False
+    return True
+
+
+def _build_ema_groups(ema_model, model):
     ema_params = dict(ema_model.named_parameters())
-    alpha = 1.0 - decay
     grouped = {}
     fallback = []
     for name, param in model.named_parameters():
         ema_param = ema_params[name]
-        model_data = param.data
         if (
-            ema_param.device == model_data.device
-            and ema_param.dtype == model_data.dtype
+            ema_param.device == param.device
+            and ema_param.dtype == param.dtype
             and ema_param.layout == torch.strided
-            and model_data.layout == torch.strided
+            and param.layout == torch.strided
             and ema_param.is_floating_point()
         ):
             key = (ema_param.device, ema_param.dtype)
-            bucket = grouped.get(key)
-            if bucket is None:
-                grouped[key] = ([ema_param], [model_data])
-            else:
-                bucket[0].append(ema_param)
-                bucket[1].append(model_data)
+            ema_list, model_list = grouped.setdefault(key, ([], []))
+            ema_list.append(ema_param)
+            model_list.append(param)
         else:
-            fallback.append((ema_param, model_data))
-
-    for ema_list, model_list in grouped.values():
-        torch._foreach_mul_(ema_list, decay)
-        torch._foreach_add_(ema_list, model_list, alpha=alpha)
-    for ema_param, model_data in fallback:
-        ema_param.mul_(decay).add_(model_data, alpha=alpha)
+            fallback.append((ema_param, param))
 
     ema_buffers = dict(ema_model.named_buffers())
-    for name, buffer in model.named_buffers():
-        ema_buffers[name].copy_(buffer)
+    # Preserve copy order and the original cross-device/dtype behavior.
+    buffers = tuple((ema_buffers[name], buffer) for name, buffer in model.named_buffers())
+    groups = tuple((tuple(ema_list), tuple(model_list)) for ema_list, model_list in grouped.values())
+    return _ema_layout(ema_model), _ema_layout(model), groups, tuple(fallback), buffers
+
+
+@torch.no_grad()
+def _update_ema_groups(groups, decay=0.9999):
+    grouped, fallback, buffers = groups
+    alpha = 1.0 - decay
+    for ema_list, model_list in grouped:
+        torch._foreach_lerp_(ema_list, model_list, alpha)
+    for ema_param, param in fallback:
+        ema_param.mul_(decay).add_(param, alpha=alpha)
+    for ema_buffer, buffer in buffers:
+        ema_buffer.copy_(buffer)
+
+
+@torch.no_grad()
+def update_ema(ema_model, model, decay=0.9999):
+    with _EMA_GROUPS_LOCK:
+        pair_cache = _EMA_GROUPS.get(ema_model)
+        if pair_cache is None:
+            pair_cache = _EMA_GROUPS[ema_model] = weakref.WeakKeyDictionary()
+        entry = pair_cache.get(model)
+        if entry is None or not (_ema_layout_matches(entry[0]) and _ema_layout_matches(entry[1])):
+            entry = pair_cache[model] = _build_ema_groups(ema_model, model)
+        _update_ema_groups(entry[2:], decay)
+
+
+def _step_with_clipped_grad(optimizer, scaler, parameters, max_norm, *, fused):
+    scaler.unscale_(optimizer)
+    if fused:
+        grads = [p.grad for p in parameters if p.grad is not None]
+        total_norm = torch.nn.utils.clip_grad._get_total_norm(grads, 2.0)
+        if grads:
+            optimizer.grad_scale = ((total_norm + 1e-6) / max_norm).clamp_min(1.0).float().reshape(1)
+            try:
+                optimizer.step()
+            finally:
+                del optimizer.grad_scale
+        else:
+            optimizer.step()
+    else:
+        total_norm = clip_grad_norm_(parameters, max_norm)
+        scaler.step(optimizer)
+    scaler.update()
+    return total_norm
 
 
 def _compute_flow_mse_loss(model_pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -1014,13 +1096,11 @@ def setup_logging(output_dir, rank):
 
 
 def format_loss_log(epoch, step, loss_dict, hw_metrics=None):
+    values = training_loss_scalars(loss_dict)
     parts = [f"epoch {epoch}-step {step}"]
-    for name, value in loss_dict.items():
-        if name in {"loss", "total_loss"} or not torch.is_tensor(value):
-            continue
-        parts.append(f"{name}: {value.item():.4f}")
-    if "total_loss" in loss_dict and torch.is_tensor(loss_dict["total_loss"]):
-        parts.append(f"total_loss: {loss_dict['total_loss'].item():.4f}")
+    parts.extend(f"{name}: {value:.4f}" for name, value in values.items() if name not in {"loss", "total_loss"})
+    if "total_loss" in values:
+        parts.append(f"total_loss: {values['total_loss']:.4f}")
     if hw_metrics:
         hw_str = format_hw_metrics(hw_metrics)
         if hw_str:
@@ -1144,12 +1224,12 @@ class KeepOpenSummaryWriter(SummaryWriter):
 
 
 def write_loss_dict_to_tensorboard(writer, loss_dict, step):
-    if "total_loss" in loss_dict and torch.is_tensor(loss_dict["total_loss"]):
-        writer.add_scalar('Loss/train', loss_dict["total_loss"].item(), step)
-    for name, value in loss_dict.items():
-        if name == "loss" or not torch.is_tensor(value):
-            continue
-        writer.add_scalar(f'Loss/{name}', value.item(), step)
+    values = training_loss_scalars(loss_dict)
+    if "total_loss" in values:
+        writer.add_scalar('Loss/train', values["total_loss"], step)
+    for name, value in values.items():
+        if name != "loss":
+            writer.add_scalar(f'Loss/{name}', value, step)
 
 
 def accumulate_loss_dict(running_loss_dict, loss_dict):
@@ -1568,21 +1648,16 @@ def _collect_regcombo_stats(model):
     return stats
 
 
-def _collect_clean_route_stats(model):
-    """Diagnostics of the clean-route routing distillation.
+def _route_stat_sum(tensors):
+    if not (dist.is_available() and dist.is_initialized()):
+        return tensors
+    packed = torch.cat([tensor.flatten() for tensor in tensors])
+    dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+    return tuple(part.view_as(tensor)
+                 for part, tensor in zip(packed.split([t.numel() for t in tensors]), tensors))
 
-    ``align_loss`` and ``contrastive_loss`` are summed over the MoE blocks,
-    because every block injects its own term into the total loss; the other
-    scalars are means over the blocks.  Expert loads and the sigma-bin sums are
-    reduced over ranks here, so the max shares and the bin means describe the
-    global batch; the per-rank scalars are averaged over ranks in
-    _reduce_clean_route_stats.  The bins split the student's sigma into equal
-    widths on [0, 1]; a bin without tokens reports 0.
-    """
-    module = model.module if hasattr(model, "module") else model
-    if not getattr(module, "is_clean_route_model", False):
-        return {}
 
+def _clean_route_stat_inputs(module):
     blocks = module.moe_blocks()
     zero = torch.zeros((), device=blocks[0].cluster_centers.device, dtype=torch.float32)
 
@@ -1592,40 +1667,44 @@ def _collect_clean_route_stats(model):
             raise RuntimeError(f"clean_route block has no {name}: the student pass did not run")
         return torch.stack([value.detach().float() for value in values])
 
-    student_load = _per_block("last_student_load")
-    teacher_load = _per_block("last_teacher_load")
-    sigma_bins = _per_block("last_sigma_bins").sum(dim=0)
-    gate_sum = _per_block("last_gate_sum")
-    gate_count = _per_block("last_gate_count")
-    if dist.is_available() and dist.is_initialized():
-        packed = torch.cat([
-            student_load.reshape(-1), teacher_load.reshape(-1), sigma_bins.reshape(-1),
-            gate_sum.reshape(-1), gate_count.reshape(-1),
-        ])
-        dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        student_part, teacher_part, bins_part, gate_sum, gate_count = packed.split(
-            [student_load.numel(), teacher_load.numel(), sigma_bins.numel(), gate_sum.numel(), gate_count.numel()]
-        )
-        student_load = student_part.view_as(student_load)
-        teacher_load = teacher_part.view_as(teacher_load)
-        sigma_bins = bins_part.view_as(sigma_bins)
+    kl = _per_block("last_kl")
+    stats = {
+        "clean_route_align_loss": _per_block("last_align_loss").sum(),
+        "clean_route_align_weight": _per_block("last_align_weight").mean(),
+        "clean_route_contrastive_loss": _per_block("last_contrastive_loss").sum(),
+        "clean_route_kl": kl.mean(),
+        "clean_route_real_kl": _per_block("last_real_kl").mean() if getattr(module, "is_dual_route_model", False) else zero,
+        "clean_route_estimated_kl": _per_block("last_estimated_kl").mean() if getattr(module, "is_dual_route_model", False) else zero,
+        "clean_route_agreement": _per_block("last_agreement").mean(),
+        "clean_route_student_entropy": _per_block("last_student_entropy").mean(),
+        "clean_route_teacher_entropy": _per_block("last_teacher_entropy").mean(),
+        "clean_route_student_image_dominance": _per_block("last_student_image_dominance").mean(),
+        "clean_route_teacher_image_dominance": _per_block("last_teacher_image_dominance").mean(),
+    }
+    for index in range(CLEAN_ROUTE_NUM_LOGGED_BLOCKS):
+        stats[f"clean_route_kl_b{index}"] = kl[index] if index < len(blocks) else zero
+    return stats, (
+        _per_block("last_student_load"), _per_block("last_teacher_load"),
+        _per_block("last_sigma_bins").sum(dim=0), _per_block("last_gate_sum"), _per_block("last_gate_count"),
+    )
+
+
+def _clean_route_global_stats(values):
+    student_load, teacher_load, sigma_bins, gate_sum, gate_count = values
+    zero = student_load.new_zeros(())
 
     def _max_share(load):
         totals = load.sum(dim=1)
         counted = totals > 0
-        if not bool(counted.any()):
-            return zero.clone()
-        return (load[counted].max(dim=1).values / totals[counted]).mean()
+        shares = load.max(dim=1).values / totals.clamp_min(1.0)
+        return torch.where(counted, shares, zero).sum() / counted.sum().clamp_min(1)
 
     student_totals = student_load.sum(dim=1)
     student_active = (student_load > 0).sum(dim=1).float()
     has_student_tokens = student_totals > 0
-    active_experts = (
-        student_active[has_student_tokens].mean() if bool(has_student_tokens.any()) else zero.clone()
-    )
-    min_active_experts = (
-        student_active[has_student_tokens].min() if bool(has_student_tokens.any()) else zero.clone()
-    )
+    active_experts = torch.where(has_student_tokens, student_active, zero).sum() / has_student_tokens.sum().clamp_min(1)
+    min_active = torch.where(has_student_tokens, student_active, float("inf")).min()
+    min_active_experts = torch.where(torch.isinf(min_active), zero, min_active)
     student_max_shares = torch.where(
         has_student_tokens,
         student_load.max(dim=1).values / student_totals.clamp_min(1.0),
@@ -1633,24 +1712,12 @@ def _collect_clean_route_stats(model):
     )
     total_gate_count = gate_count.sum()
 
-    kl = _per_block("last_kl")
     stats = {
-        "clean_route_align_loss": _per_block("last_align_loss").sum(),
-        "clean_route_align_weight": _per_block("last_align_weight").mean(),
-        "clean_route_contrastive_loss": _per_block("last_contrastive_loss").sum(),
-        "clean_route_kl": kl.mean(),
-        "clean_route_real_kl": _per_block("last_real_kl").mean() if getattr(module, "is_dual_route_model", False) else zero.clone(),
-        "clean_route_estimated_kl": _per_block("last_estimated_kl").mean() if getattr(module, "is_dual_route_model", False) else zero.clone(),
-        "clean_route_agreement": _per_block("last_agreement").mean(),
-        "clean_route_student_entropy": _per_block("last_student_entropy").mean(),
-        "clean_route_teacher_entropy": _per_block("last_teacher_entropy").mean(),
         "clean_route_gate_mean": torch.where(
             total_gate_count > 0, gate_sum.sum() / total_gate_count.clamp_min(1.0), zero
         ),
         "clean_route_student_max_share": _max_share(student_load),
         "clean_route_teacher_max_share": _max_share(teacher_load),
-        "clean_route_student_image_dominance": _per_block("last_student_image_dominance").mean(),
-        "clean_route_teacher_image_dominance": _per_block("last_teacher_image_dominance").mean(),
         "clean_route_student_active_experts": active_experts,
         "clean_route_student_min_active_experts": min_active_experts,
     }
@@ -1661,11 +1728,19 @@ def _collect_clean_route_stats(model):
         stats[f"clean_route_kl_s{index}"] = torch.where(has_tokens, sigma_bins[0, index] / denominator, zero)
         stats[f"clean_route_agree_s{index}"] = torch.where(has_tokens, sigma_bins[1, index] / denominator, zero)
     for index in range(CLEAN_ROUTE_NUM_LOGGED_BLOCKS):
-        stats[f"clean_route_kl_b{index}"] = kl[index] if index < len(blocks) else zero.clone()
         stats[f"clean_route_student_max_share_b{index}"] = (
-            student_max_shares[index] if index < len(blocks) else zero.clone()
+            student_max_shares[index] if index < student_load.shape[0] else zero
         )
     return stats
+
+
+def _collect_clean_route_stats(model):
+    """Report rank-local scalars and diagnostics derived from global token counts."""
+    module = model.module if hasattr(model, "module") else model
+    if not getattr(module, "is_clean_route_model", False):
+        return {}
+    local, counts = _clean_route_stat_inputs(module)
+    return {**local, **_clean_route_global_stats(_route_stat_sum(counts))}
 
 
 def _reduce_clean_route_stats(loss_dict):
@@ -1699,24 +1774,7 @@ def _corr_router_generator(global_seed, step, micro_step, rank, device):
     return generator
 
 
-def _collect_corr_router_stats(model):
-    """Diagnostics of the corr_router routing correction, over the global batch.
-
-    The blocks' per-sigma-bin sums (rows CORR_BIN_ROWS, over prototype-routed
-    tokens) and the model's reference counts are summed over ranks here, so
-    every value describes the global batch and is the same on every rank.  A
-    token "switched" when its top-1 under s + delta differs from its top-1
-    under s; "ref" / "noref" split the tokens by whether their image had a
-    reference this step.  ``ref_frac`` is the share of prototype-routed images
-    with a reference and ``ref_gap`` their mean sigma_ref - sigma.
-    ``null_ref_frac`` counts null estimates over the same routed-image denominator. The bins
-    split the image's sigma into equal widths on [0, 1]; a ratio without
-    tokens reports 0.
-    """
-    module = model.module if hasattr(model, "module") else model
-    if not getattr(module, "is_corr_router_model", False):
-        return {}
-
+def _corr_router_stat_inputs(module):
     blocks = module.moe_blocks()
     if (module.last_corr_reference is None or module.last_corr_null_ref_count is None
             or any(block.last_corr_bins is None or block.last_corr_extrema is None for block in blocks)):
@@ -1725,16 +1783,14 @@ def _collect_corr_router_stats(model):
     extrema = torch.stack([block.last_corr_extrema.detach().float() for block in blocks])
     reference = torch.cat((module.last_corr_reference.detach().float(),
                            module.last_corr_null_ref_count.detach().float().reshape(1)))
+    return bins, reference, extrema
+
+
+def _corr_router_global_stats(bins, reference, extrema):
     if dist.is_available() and dist.is_initialized():
-        packed = torch.cat([bins.reshape(-1), reference.reshape(-1)])
-        dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        bins_part, reference = packed.split([bins.numel(), reference.numel()])
-        bins = bins_part.view_as(bins)
-        extrema_max = extrema[:, (0, 2)].contiguous()
-        extrema_min = extrema[:, 1].contiguous()
-        dist.all_reduce(extrema_max, op=dist.ReduceOp.MAX)
-        dist.all_reduce(extrema_min, op=dist.ReduceOp.MIN)
-        extrema = torch.stack((extrema_max[:, 0], extrema_min, extrema_max[:, 1]), dim=1)
+        extrema[:, 1].neg_()
+        dist.all_reduce(extrema, op=dist.ReduceOp.MAX)
+        extrema[:, 1].neg_()
 
     zero = torch.zeros((), device=bins.device, dtype=torch.float32)
 
@@ -1779,12 +1835,40 @@ def _collect_corr_router_stats(model):
     for index in range(CORR_ROUTER_NUM_LOGGED_BLOCKS):
         stats[f"corr_router_delta_abs_b{index}"] = (
             _ratio(per_block[index, row["delta_abs"]], per_block[index, row["tokens"]])
-            if index < len(blocks) else zero.clone()
+            if index < bins.shape[0] else zero
         )
         stats[f"corr_router_gate_neg_frac_b{index}"] = (
             _ratio(per_block[index, row["gate_negative"]], per_block[index, row["tokens"]])
-            if index < len(blocks) else zero.clone()
+            if index < bins.shape[0] else zero
         )
+    return stats
+
+
+def _collect_corr_router_stats(model):
+    """Report gate, correction, and reference diagnostics for the global batch."""
+    module = model.module if hasattr(model, "module") else model
+    if not getattr(module, "is_corr_router_model", False):
+        return {}
+    bins, reference, extrema = _corr_router_stat_inputs(module)
+    return _corr_router_global_stats(*_route_stat_sum((bins, reference)), extrema)
+
+
+def _collect_training_route_stats(model, *, clean_route, corr_router):
+    """Pack rank-averaged scalars and both models' counters into one SUM."""
+    module = model.module if hasattr(model, "module") else model
+    clean = _clean_route_stat_inputs(module) if clean_route else None
+    corr = _corr_router_stat_inputs(module) if corr_router else None
+    fields = (torch.stack(tuple(clean[0].values())), *clean[1]) if clean else ()
+    reduced = _route_stat_sum(fields + (corr[:2] if corr else ()))
+    stats = {}
+    if clean:
+        values = reduced[0]
+        if dist.is_available() and dist.is_initialized():
+            values = values / dist.get_world_size()
+        stats.update(zip(clean[0], values.unbind()))
+        stats.update(_clean_route_global_stats(reduced[1:len(fields)]))
+    if corr:
+        stats.update(_corr_router_global_stats(*reduced[len(fields):], corr[2]))
     return stats
 
 
@@ -3175,6 +3259,7 @@ def main(**kwargs):
 
 
 def worker(gpu, cfg):
+    configure_training_threads(cfg.world_size)
     cfg.gpu = gpu
     cfg.rank = cfg.pmi_rank * cfg.gpus_per_machine + gpu
     print(f"Rank {cfg.rank} is working on GPU {gpu}")
@@ -3339,6 +3424,7 @@ def worker(gpu, cfg):
             img_dataset,
             batch_sampler=resumable_batch_sampler,
             num_workers=cfg.img_num_workers,
+            worker_init_fn=init_training_loader_worker,
             pin_memory=True,
             prefetch_factor=cfg.prefetch_factor,
             persistent_workers=True,
@@ -3373,6 +3459,7 @@ def worker(gpu, cfg):
             img_dataset,
             batch_sampler=resumable_batch_sampler,
             num_workers=cfg.img_num_workers,
+            worker_init_fn=init_training_loader_worker,
             pin_memory=True,
             prefetch_factor=cfg.prefetch_factor,
             persistent_workers=True,
@@ -3565,7 +3652,7 @@ def worker(gpu, cfg):
         enabled=hw_monitor_enabled and teacher_kind is not None,
     )
 
-    model = DistributedDataParallel(model, device_ids=[gpu])
+    model = DistributedDataParallel(model, device_ids=[gpu], **training_ddp_kwargs())
 
     # Restore only after every restart-only initialization. DataLoader has its
     # own generator, while sample augmentations derive from sampler positions.
@@ -3600,6 +3687,14 @@ def worker(gpu, cfg):
     model.train()
     model_ema.eval()
     optimizer.zero_grad(set_to_none=True)
+    optimization_parameters = tuple(model.parameters())
+    ema_groups = _build_ema_groups(model_ema, model.module)[2:]
+    fused_clip = (
+        not scaler.is_enabled() and getattr(optimizer, "_step_supports_amp_scaling", False)
+        and cfg.max_grad_norm > 0
+        and all(p.is_cuda and p.dtype == torch.float32 for p in optimization_parameters)
+        and hasattr(torch.nn.utils.clip_grad, "_get_total_norm")
+    )
     
     logging.info('Start the training loop')
 
@@ -3664,8 +3759,7 @@ def worker(gpu, cfg):
 
         ################################# VAE preprocess
         if cfg.use_pre_latents:
-            posterior = DiagonalGaussianDistribution(rank_img_z)
-            rank_img_z = posterior.sample().mul_(0.18215)
+            rank_img_z = sample_preencoded_latents(rank_img_z).mul_(0.18215)
             rank_img_z = rearrange(rank_img_z, "B C H W -> B C 1 H W") # [B, 4, 1, 32, 32] img 256x256
         else:
             rank_images = rearrange(rank_images, "B C 1 H W -> B C H W")
@@ -3746,12 +3840,11 @@ def worker(gpu, cfg):
             if cfg.model_name in REGCOMBO_MODELS:
                 for stat_name, stat_value in _collect_regcombo_stats(model).items():
                     loss_dict[stat_name] = stat_value
-            if cfg.model_name in CLEAN_ROUTE_MODELS:
-                for stat_name, stat_value in _collect_clean_route_stats(model).items():
-                    loss_dict[stat_name] = stat_value
-            if cfg.model_name in CORR_ROUTER_MODELS:
-                for stat_name, stat_value in _collect_corr_router_stats(model).items():
-                    loss_dict[stat_name] = stat_value
+            if cfg.model_name in CLEAN_ROUTE_MODELS or cfg.model_name in CORR_ROUTER_MODELS:
+                loss_dict.update(_collect_training_route_stats(
+                    model, clean_route=cfg.model_name in CLEAN_ROUTE_MODELS,
+                    corr_router=cfg.model_name in CORR_ROUTER_MODELS,
+                ))
         if cfg.model_name in DENOISING_REGRET_MODELS:
             if not isinstance(model_output, tuple) or len(model_output) != 2:
                 raise ValueError(
@@ -3835,7 +3928,6 @@ def worker(gpu, cfg):
             if cfg.model_name in REGCOMBO_MODELS:
                 _reduce_regcombo_stats(logged_loss_dict)
             if cfg.model_name in CLEAN_ROUTE_MODELS:
-                _reduce_clean_route_stats(logged_loss_dict)
                 # Auxiliary losses are attached to the autograd graph by
                 # AddAuxiliaryLoss.  This detached display value makes their
                 # contribution visible without changing the tensor passed below.
@@ -3846,21 +3938,20 @@ def worker(gpu, cfg):
                 ).detach()
 
         with step_timer.measure_optimizer():
-            scaler.unscale_(optimizer)
-            grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            grad_norm = _step_with_clipped_grad(
+                optimizer, scaler, optimization_parameters, cfg.max_grad_norm, fused=fused_clip
+            )
             if log_step:
                 logged_loss_dict["grad_norm_preclip"] = (
                     grad_norm.detach().float()
                     if torch.is_tensor(grad_norm)
                     else torch.tensor(float(grad_norm), dtype=torch.float32)
                 )
-            scaler.step(optimizer)
-            scaler.update()
             # Update noise expert as EMA of shared expert (if model supports it)
             if hasattr(model.module, 'update_noise_expert_ema'):
                 model.module.update_noise_expert_ema()
             optimizer.zero_grad(set_to_none=True)
-            update_ema(model_ema, model.module)
+            _update_ema_groups(ema_groups)
 
         step_timing_metrics = step_timer.finish_step(grad_mix=accum_steps)
         # Record step completion and log AFTER optimizer step + EMA update so
@@ -3870,6 +3961,7 @@ def worker(gpu, cfg):
             hw_metrics = hw_monitor.collect_window_metrics(
                 ram_cache=getattr(img_dataset, "ram_cache", None) if cfg.use_pre_latents else None
             )
+            logged_loss_dict = training_loss_scalars(logged_loss_dict)
             logging.info(format_loss_log(epoch, step, logged_loss_dict, hw_metrics=hw_metrics))
             if cfg.rank == 0 and step_timing_metrics:
                 logging.info(format_step_timing_log(step, step_timing_metrics))
@@ -3877,7 +3969,7 @@ def worker(gpu, cfg):
                 if cfg.model_name in REGCOMBO_MODELS:
                     # The norm before clipping: an expert term that dominates the
                     # update shows here before it shows in the loss.
-                    writer.add_scalar('regcombo/grad_norm_preclip', float(grad_norm), step)
+                    writer.add_scalar('regcombo/grad_norm_preclip', logged_loss_dict["grad_norm_preclip"], step)
                 write_loss_dict_to_tensorboard(writer, logged_loss_dict, step)
                 if hw_metrics:
                     write_hw_metrics_to_tensorboard(writer, hw_metrics, step)

@@ -83,26 +83,26 @@ class UpdateEmaAndMseVectorizationTests(unittest.TestCase):
                 p.add_(torch.randn_like(p) * 0.3)
             model.buf.add_(7)
 
-        with (
-            mock.patch.object(torch, "_foreach_mul_", wraps=torch._foreach_mul_) as spy_mul,
-            mock.patch.object(torch, "_foreach_add_", wraps=torch._foreach_add_) as spy_add,
-        ):
+        exact_bf16 = ema_fast.pbf16.double().lerp(model.pbf16.double(), 0.001).to(torch.bfloat16)
+        with mock.patch.object(torch, "_foreach_lerp_", wraps=torch._foreach_lerp_) as spy_lerp:
             train.update_ema(ema_fast, model, decay=0.999)
-        self.assertEqual(spy_mul.call_count, 3)  # fp32, fp64, bf16 buckets
-        self.assertEqual(spy_add.call_count, spy_mul.call_count)
+        self.assertEqual(spy_lerp.call_count, 3)  # fp32, fp64, bf16 buckets
 
         _legacy_update_ema(ema_ref, model, decay=0.999)
         for (name, p_fast), (_, p_ref) in zip(
             ema_fast.named_parameters(), ema_ref.named_parameters()
         ):
-            torch.testing.assert_close(p_fast, p_ref, rtol=0, atol=1e-7, msg=name)
+            if p_fast.dtype == torch.bfloat16:
+                torch.testing.assert_close(p_fast, exact_bf16, rtol=0, atol=0, msg=name)
+            else:
+                torch.testing.assert_close(p_fast, p_ref, rtol=1e-6, atol=1e-7, msg=name)
         torch.testing.assert_close(ema_fast.buf, ema_ref.buf, rtol=0, atol=0)
 
         # Mismatched dtype between EMA and model skips _foreach and hits fallback cleanly.
         model_mm = nn.Linear(4, 2)
         ema_mm_fast = nn.Linear(4, 2).double()
         ema_mm_ref = copy.deepcopy(ema_mm_fast)
-        with mock.patch.object(torch, "_foreach_mul_", wraps=torch._foreach_mul_) as spy_mm:
+        with mock.patch.object(torch, "_foreach_lerp_", wraps=torch._foreach_lerp_) as spy_mm:
             train.update_ema(ema_mm_fast, model_mm, decay=0.99)
         self.assertEqual(spy_mm.call_count, 0)
         _legacy_update_ema(ema_mm_ref, model_mm, decay=0.99)
@@ -120,7 +120,7 @@ class UpdateEmaAndMseVectorizationTests(unittest.TestCase):
         c_ema_ref = copy.deepcopy(c_model)
         with torch.no_grad():
             c_model.z.add_(torch.randn_like(c_model.z) * 0.2)
-        with mock.patch.object(torch, "_foreach_mul_", wraps=torch._foreach_mul_) as spy_c:
+        with mock.patch.object(torch, "_foreach_lerp_", wraps=torch._foreach_lerp_) as spy_c:
             train.update_ema(c_ema_fast, c_model, decay=0.95)
         self.assertEqual(spy_c.call_count, 0)
         _legacy_update_ema(c_ema_ref, c_model, decay=0.95)
@@ -135,7 +135,7 @@ class UpdateEmaAndMseVectorizationTests(unittest.TestCase):
         b_model = _BufOnly()
         b_ema = _BufOnly()
         b_ema.step.zero_()
-        with mock.patch.object(torch, "_foreach_mul_", wraps=torch._foreach_mul_) as spy_b:
+        with mock.patch.object(torch, "_foreach_lerp_", wraps=torch._foreach_lerp_) as spy_b:
             train.update_ema(b_ema, b_model, decay=0.99)
         self.assertEqual(spy_b.call_count, 0)
         self.assertEqual(int(b_ema.step.item()), 5)
@@ -175,7 +175,7 @@ class UpdateEmaAndMseVectorizationTests(unittest.TestCase):
         self.assertIsInstance(mse_assigns[0].value.func, ast.Name)
         self.assertEqual(mse_assigns[0].value.func.id, "_compute_flow_mse_loss")
 
-        gated_calls = {"_collect_clean_route_stats", "_collect_corr_router_stats", "write_loss_dict_to_tensorboard"}
+        gated_calls = {"_collect_training_route_stats", "write_loss_dict_to_tensorboard"}
         found_gated = set()
 
         def _visit(node, under_log_step=False):

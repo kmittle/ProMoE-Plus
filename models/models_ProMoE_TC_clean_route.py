@@ -51,11 +51,15 @@ from .models_ProMoE_TC import (
     _select_all_batch,
     _select_batch,
     _tensor_version,
+    moe_ffn_forward,
     build_all_cond_label_partition,
     build_label_partition,
 )
 from .models_ProMoE_TC import SparseMoeBlock as ConferenceSparseMoeBlock
-from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
+from .modules import get_2d_sincos_pos_embed, Attention, adaln_modulate, has_forward_hooks, modulation_from_condition, precompute_modulation_silu, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
+from .triton_dit_kernels import fused_gated_residual_add
+from .triton_dit_kernels import _usable as _can_use_triton_ops
+from .triton_router_ops import fused_cosine_router
 
 
 CLEAN_ROUTE_CONFIG_KEYS = (
@@ -243,6 +247,8 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             return torch.zeros((), device=self.cluster_centers.device)
         return super().compute_routing_contrastive_loss(token_embeddings, cluster_assignments, use_top_k=use_top_k)
 
+    _segmented_contrastive_impl = compute_routing_contrastive_loss
+
     def forward(self, hidden_states, labels, timestep=None):
         if self._phase is None:
             return super().forward(hidden_states, labels, timestep)
@@ -261,9 +267,15 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
                 routed_ref = None
             elif partition.has_cond:
                 cond_idx = partition.cond_image_idx
-                tokens = hidden_states.index_select(0, cond_idx).reshape(-1, self.hidden_size)
-                indices = expert_indices.index_select(0, cond_idx).reshape(-1, self.top_k)
-                weights = router_weights.index_select(0, cond_idx).reshape(-1, self.top_k)
+                cached = self._cached_routing_inputs(hidden_states, labels)
+                tokens = cached.tokens if cached is not None else hidden_states.index_select(
+                    0, cond_idx
+                ).reshape(-1, self.hidden_size)
+                if cached is not None and cached.indices is not None:
+                    indices, weights = cached.indices, cached.weights
+                else:
+                    indices = expert_indices.index_select(0, cond_idx).reshape(-1, self.top_k)
+                    weights = router_weights.index_select(0, cond_idx).reshape(-1, self.top_k)
                 routed_ref = cond_idx
             else:
                 tokens = hidden_states.reshape(-1, self.hidden_size)[:0]
@@ -275,13 +287,42 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             indices = expert_indices.reshape(-1, self.top_k)
             weights = router_weights.reshape(-1, self.top_k)
             routed_ref = None
-        cosines = self._alignment_cosines(tokens)
+        cosines = self._alignment_from_hidden(hidden_states, labels, tokens)
 
         if self._phase == "teacher":
             self._record_teacher(tokens, indices, cosines, seq_len)
             return final_output, None
         loss = self._student_losses(conference_loss, indices, weights, cosines, routed_ref, seq_len)
         return final_output, loss
+
+    _can_merge_block_residual = forward
+
+    def _alignment_from_hidden(self, hidden_states, labels, tokens, *, cond_image_idx=None):
+        detached = self._phase == "student" and getattr(self, "align_detach_base", False)
+        guard = torch.no_grad() if detached else contextlib.nullcontext()
+        with guard:
+            # Use the same FP32 teacher scores whether routing ran for diagnostics
+            # or the last block skipped its experts altogether.
+            if (
+                self._phase == "teacher" and not torch.is_grad_enabled()
+                and hidden_states.dtype == self.cluster_centers.dtype == torch.float32
+                and hidden_states.shape[-1] <= 2048 and self.num_routed_experts <= 16
+                and _can_use_triton_ops(hidden_states, self.cluster_centers)
+            ):
+                batch_size = hidden_states.shape[0]
+                if cond_image_idx is None and self.use_uncond_expert:
+                    cond_image_idx = self._get_label_partition(labels, batch_size).cond_image_idx
+                images = cond_image_idx if cond_image_idx is not None and cond_image_idx.numel() < batch_size else None
+                with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                    centers = F.normalize(self.cluster_centers, p=2, dim=1).contiguous()
+                    return fused_cosine_router(hidden_states, images, centers)
+            cached = self._cached_routing_inputs(hidden_states, labels)
+            if cached is not None and tokens.dtype == self.cluster_centers.dtype == torch.float32:
+                if cached.scores.dtype == torch.float32:
+                    return cached.scores.detach() if detached else cached.scores
+                with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                    return cached.unit @ cached.centers.T
+            return self._alignment_cosines(tokens)
 
     def _alignment_cosines(self, tokens):
         """Token-prototype cosines in float32, outside autocast."""
@@ -328,6 +369,29 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             self.last_teacher_entropy = None
             self.last_teacher_load = None
             self.last_teacher_image_dominance = None
+
+    def _record_teacher_only(self, hidden_states, labels):
+        indices = None
+        if self._record_diagnostics or self.contrastive_source == "teacher":
+            _, indices, _ = self.compute_router(hidden_states, labels)
+        self._router_output = None
+        batch_size, seq_len, _ = hidden_states.shape
+        cached = self._cached_routing_inputs(hidden_states, labels)
+        if cached is not None and cached.indices is not None:
+            cosines = self._alignment_from_hidden(hidden_states, labels, cached.tokens)
+            self._record_teacher(cached.tokens, cached.indices, cosines, seq_len)
+            return
+        tokens = hidden_states
+        if self.use_uncond_expert:
+            partition = self._get_label_partition(labels, batch_size, uncond_label=UNCOND_LABEL)
+            if not partition.all_cond:
+                tokens = hidden_states.index_select(0, partition.cond_image_idx)
+                if indices is not None:
+                    indices = indices.index_select(0, partition.cond_image_idx)
+        tokens = tokens.reshape(-1, self.hidden_size)
+        if indices is not None:
+            indices = indices.reshape(-1, self.top_k)
+        self._record_teacher(tokens, indices, self._alignment_from_hidden(hidden_states, labels, tokens), seq_len)
 
     def _student_losses(self, conference_loss, indices, weights, cosines, routed, seq_len):
         teacher = self._teacher
@@ -455,6 +519,27 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
 #                                 Core ProMoE Model                             #
 #################################################################################
 
+def independent_teacher_tail(blocks, final_layer):
+    if final_layer or torch.is_grad_enabled() or not blocks:
+        return None
+    block = blocks[-1]
+    if not block.use_moe:
+        return None
+    mlp = block.mlp
+    if (
+        getattr(mlp, "_phase", None) != "teacher"
+        or getattr(mlp, "_teacher_batch_offset", 0) != 0
+        or not hasattr(mlp, "_record_teacher_only")
+        or "forward" in mlp.__dict__
+        or has_forward_hooks(block)
+        or has_forward_hooks(mlp)
+        or any(has_forward_hooks(module) for module in mlp.experts.modules())
+        or (mlp.use_shared_expert and any(has_forward_hooks(module) for module in mlp.shared_expert.modules()))
+    ):
+        return None
+    return block
+
+
 class DiTBlock(nn.Module):
     """
     A DiT block with adaptive layer norm zero (adaLN-Zero) conditioning.
@@ -482,15 +567,17 @@ class DiTBlock(nn.Module):
             nn.Linear(hidden_size, 6 * hidden_size, bias=True)
         )
 
-    def forward(self, x, c, label):
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
-        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
+    def forward(self, x, c, label, *, teacher_only=False, c_silu=None):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation_from_condition(
+            self.adaLN_modulation, c, c_silu
+        ).chunk(6, dim=1)
+        attn_input = adaln_modulate(self.norm1, x, shift_msa, scale_msa, linear_consumer=self.attn)
+        x = fused_gated_residual_add(x, gate_msa, self.attn(attn_input))
         if self.use_moe:
-            x_mlp, aux_loss = self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp), label)
-            if aux_loss is not None:
-                x_mlp = AddAuxiliaryLoss.apply(x_mlp, aux_loss)
-            return x + gate_mlp.unsqueeze(1) * x_mlp
-        return x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+            return moe_ffn_forward(self.mlp, self.norm2, x, shift_mlp, scale_mlp, gate_mlp, label,
+                                   teacher_only=teacher_only)
+        mlp_input = adaln_modulate(self.norm2, x, shift_mlp, scale_mlp, linear_consumer=self.mlp)
+        return fused_gated_residual_add(x, gate_mlp, self.mlp(mlp_input))
 
 
 class DiT(nn.Module):
@@ -612,7 +699,7 @@ class DiT(nn.Module):
         assert h * w == x.shape[1]
 
         x = x.reshape(shape=(x.shape[0], h, w, p, p, c))
-        x = torch.einsum('nhwpqc->nchpwq', x)
+        x = x.permute(0, 5, 1, 3, 2, 4).contiguous()
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
@@ -677,13 +764,22 @@ class DiT(nn.Module):
             (block._label_partition, block._skip_contrastive_loss, block._zero_sync_contrastive)
             for block in blocks
         ]
+        teacher_tail = independent_teacher_tail(self.blocks, final_layer)
         try:
             for block in blocks:
                 block.set_label_partition(partition)
                 block._skip_contrastive_loss = skip_contrastive
                 block._zero_sync_contrastive = True
+            c_silu = precompute_modulation_silu(c)
             for block in self.blocks:
-                x = block(x, c, labels)                     # (N, T, D)
+                standard_block = getattr(block.forward, "__func__", None) is DiTBlock.forward
+                kwargs = {"c_silu": c_silu} if (
+                    c_silu is not None and standard_block and not has_forward_hooks(block)
+                ) else {}
+                if block is teacher_tail and standard_block:
+                    block(x, c, labels, teacher_only=True, **kwargs)
+                    break
+                x = block(x, c, labels, **kwargs)
         finally:
             for block, (prev_partition, prev_skip, prev_zero_sync) in zip(blocks, prev_state):
                 block.set_label_partition(prev_partition)

@@ -57,11 +57,12 @@ from .models_ProMoE_TC import (
     build_all_cond_label_partition,
     build_label_partition_from_tensors,
 )
+from .models_ProMoE_TC import _moe_runtime_state
 from .models_ProMoE_TC_clean_route import SparseMoeBlock as CleanRouteSparseMoeBlock
 from .models_ProMoE_TC_clean_route import UNCOND_LABEL, clean_route_align_scale, parse_clean_route_config
 from .models_ProMoE_TC_corr_router import CorrRouterBlockMixin
 from .models_ProMoE_TC_corr_router import DiT as CorrRouterDiT
-from .moe_grouped_gemm import grouped_moe_nograd_weight_cache
+from .moe_grouped_gemm import grouped_moe_nograd_weight_cache, reuse_packed_weights_in_student
 
 
 #################################################################################
@@ -100,13 +101,31 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
             raise RuntimeError(
                 f"teacher_batch_offset={offset} must be smaller than batch_size={hidden_states.shape[0]}"
             )
-        final_output, _ = super(CleanRouteSparseMoeBlock, self).forward(hidden_states, labels, timestep)
-        router_weights, expert_indices, _ = self._router_output
+        state = _moe_runtime_state(self)
+        if state.get("teacher_prefix"):
+            router_weights, expert_indices, _ = self.compute_router(hidden_states, labels, timestep)
+            prefix = hidden_states[:offset]
+            request = state.get("expert_input")
+            if request is not None:
+                _, projected, residual, gate, completed = request
+                state["expert_input"] = (
+                    prefix, projected[:offset] if projected is not None else None,
+                    residual[:offset] if residual is not None else None, gate[:offset], completed,
+                )
+            try:
+                final_output = self._dispatch_experts(prefix, router_weights[:offset], expert_indices[:offset])
+            finally:
+                if request is not None:
+                    state["expert_input"] = request
+        else:
+            final_output, _ = super(CleanRouteSparseMoeBlock, self).forward(hidden_states, labels, timestep)
+            router_weights, expert_indices, _ = self._router_output
         self._router_output = None
 
         teacher_hidden = hidden_states[offset:]
         teacher_indices = expert_indices[offset:]
         batch_size, seq_len, _ = teacher_hidden.shape
+        suffix_cond_idx = None
         if self.use_uncond_expert:
             partition = self._get_label_partition(
                 labels,
@@ -127,9 +146,12 @@ class SparseMoeBlock(CorrRouterBlockMixin, CleanRouteSparseMoeBlock):
         else:
             tokens = teacher_hidden.reshape(-1, self.hidden_size)
             indices = teacher_indices.reshape(-1, self.top_k)
-        cosines = self._alignment_cosines(tokens)
+        teacher_labels = labels[offset:] if labels is not None else None
+        cosines = self._alignment_from_hidden(teacher_hidden, teacher_labels, tokens, cond_image_idx=suffix_cond_idx)
         self._record_teacher(tokens, indices, cosines, seq_len)
         return final_output, None
+
+    _can_merge_block_residual = forward
 
     def _student_losses(self, conference_loss, indices, weights, cosines, routed, seq_len):
         delta = self._corr_delta
@@ -202,6 +224,7 @@ class DiT(CorrRouterDiT):
                 record_diagnostics=record_diagnostics,
             )
 
+    @reuse_packed_weights_in_student
     def forward(self, x, timestep, context, clean_route_z=None, clean_route_noise=None,
                 clean_route_sigma=None, corr_router_sigma=None, corr_router_generator=None,
                 corr_reference_x0=None, corr_reference_sigma=None, training_step=None,
@@ -319,6 +342,7 @@ class DiT(CorrRouterDiT):
                         with torch.no_grad():
                             self._set_phase("teacher", record_diagnostics=record_diagnostics)
                             # No reference: the teacher routes by the uncorrected cosines.
+                            # The independent tail only needs to record its routing target.
                             with self._use_label_partition(teacher_partition):
                                 self._run(teacher_x, teacher_t, teacher_y, teacher_labels, final_layer=False)
                 elif has_routed:

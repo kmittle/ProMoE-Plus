@@ -16,6 +16,56 @@ except ImportError:
 FID_WEIGHTS_URL = 'https://github.com/mseitzer/pytorch-fid/releases/download/fid_weights/pt_inception-2015-12-05-6726825d.pth'  # noqa: E501
 
 
+def training_ddp_kwargs():
+    bucket_cap_mb = int(os.environ.get("PROMOE_DDP_BUCKET_CAP_MB", "100"))
+    if bucket_cap_mb <= 0:
+        raise ValueError("PROMOE_DDP_BUCKET_CAP_MB must be a positive integer")
+    return {"gradient_as_bucket_view": True, "bucket_cap_mb": bucket_cap_mb}
+
+
+def configure_training_threads(world_size):
+    """Use a small per-rank intra-op pool unless the launcher selected one."""
+    threads = max(1, min(4, (os.cpu_count() or 1) // max(world_size, 1)))
+    omp, mkl = os.environ.get("OMP_NUM_THREADS"), os.environ.get("MKL_NUM_THREADS")
+    os.environ.setdefault("OMP_NUM_THREADS", mkl if mkl is not None else str(threads))
+    os.environ.setdefault("MKL_NUM_THREADS", omp if omp is not None else str(threads))
+    if omp is None and mkl is None:
+        torch.set_num_threads(threads)
+
+
+def init_training_loader_worker(_worker_id):
+    torch.set_num_threads(1)
+
+
+class _TrainingLossScalars(dict):
+    """Metrics that have already been transferred to the host."""
+
+
+def training_loss_scalars(loss_dict):
+    """Read all scalar metrics with one transfer per device and dtype."""
+    if isinstance(loss_dict, _TrainingLossScalars):
+        return loss_dict
+    groups = {}
+    for name, value in loss_dict.items():
+        if torch.is_tensor(value):
+            groups.setdefault((value.device, value.dtype), []).append((name, value.detach().reshape(())))
+    result = {}
+    for entries in groups.values():
+        packed = torch.stack([value for _, value in entries])
+        result.update(zip((name for name, _ in entries), packed.cpu().tolist()))
+    return _TrainingLossScalars((name, result[name]) for name in loss_dict if name in result)
+
+
+def sample_preencoded_latents(parameters):
+    """Draw the same posterior sample as Diffusers without computing the unused variance."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    mean, logvar = parameters.chunk(2, dim=1)
+    std = torch.exp(0.5 * logvar.clamp(-30.0, 20.0))
+    noise = randn_tensor(mean.shape, device=parameters.device, dtype=parameters.dtype)
+    return mean + std * noise
+
+
 class InceptionV3(nn.Module):
     """Pretrained InceptionV3 network returning feature maps"""
 

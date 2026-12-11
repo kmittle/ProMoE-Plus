@@ -43,7 +43,8 @@ class SparseMoeBlock(CleanRouteBlock):
         if cosines.shape[0] % (2 * seq_len):
             raise RuntimeError("dual teacher pass needs equal real/estimated image batches")
         half = cosines.shape[0] // 2
-        super()._record_teacher(tokens[:half], indices[:half], cosines[:half], seq_len)
+        real_indices = indices[:half] if indices is not None else None
+        super()._record_teacher(tokens[:half], real_indices, cosines[:half], seq_len)
         self._teacher["estimated_log_q"] = F.log_softmax(cosines[half:] / self.align_temperature, dim=1)
 
     def reset_clean_route_stats(self):

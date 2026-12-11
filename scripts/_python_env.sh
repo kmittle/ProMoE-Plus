@@ -8,6 +8,7 @@
 
 PROMOE_TRAIN_PYTHON="/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python"
 PROMOE_EVAL_PYTHON="/mnt/data2/yujie/.conda/envs/fid_eval/bin/python"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 if [[ ! -x "$PROMOE_TRAIN_PYTHON" || ! -x "$PROMOE_EVAL_PYTHON" ]]; then
     if [[ "${PROMOE_ALLOW_LOCAL_FALLBACK:-0}" != "1" ]]; then

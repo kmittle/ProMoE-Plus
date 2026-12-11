@@ -1,12 +1,16 @@
+import contextlib
 import torch
 import torch.nn as nn
 import numpy as np
 import math
 import threading
+import os
 from functools import partial
 import torch.nn.functional as F
 from itertools import repeat
 import collections.abc
+
+from .triton_dit_kernels import _apply_adaln, can_fuse_adaln
 
 try:
     from torch.utils._python_dispatch import _get_current_dispatch_mode
@@ -59,8 +63,7 @@ class Mlp(nn.Module):
         self.drop2 = nn.Dropout(drop_probs[1])
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = self.act(x)
+        x = linear_tanh_gelu(self.fc1, self.act, x)
         x = self.drop1(x)
         x = self.norm(x)
         x = self.fc2(x)
@@ -78,7 +81,7 @@ class MoeMLP(nn.Module):
         self.act_fn = nn.GELU(approximate='tanh')
 
     def forward(self, x):
-        return self.down_proj(self.act_fn(self.up_proj(x)))
+        return self.down_proj(linear_tanh_gelu(self.up_proj, self.act_fn, x))
 
 
 class MoeMLP_DiffMoE(nn.Module):
@@ -171,6 +174,193 @@ class Attention(nn.Module):
 
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
+def has_forward_hooks(module):
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    )
+
+
+def has_module_hooks(module):
+    return bool(
+        has_forward_hooks(module) or module._backward_hooks or module._backward_pre_hooks
+        or nn.modules.module._global_backward_hooks or nn.modules.module._global_backward_pre_hooks
+    )
+
+
+def _consumer_has_input_hooks(module):
+    if has_module_hooks(module):
+        return True
+    if type(module) is nn.Linear:
+        return False
+    if type(module) is Attention:
+        return has_module_hooks(module.qkv)
+    if type(module) is Mlp:
+        return has_module_hooks(module.fc1)
+    if type(module) is MoeMLP:
+        return has_module_hooks(module.up_proj)
+    return any(has_module_hooks(child) for child in module.modules())
+
+
+def adaln_modulate(norm, x, shift, scale, *, linear_consumer=None, also_bf16=False):
+    if (
+        not can_fuse_adaln(x, shift, scale)
+        or type(norm) is not nn.LayerNorm or norm.elementwise_affine
+        or norm.normalized_shape != (x.shape[-1],)
+        or "forward" in norm.__dict__
+        or has_forward_hooks(norm)
+        or norm._backward_hooks or norm._backward_pre_hooks
+        or nn.modules.module._global_backward_hooks or nn.modules.module._global_backward_pre_hooks
+    ):
+        result = modulate(norm(x), shift, scale)
+        return (result, result.to(torch.bfloat16)) if also_bf16 else result
+    if linear_consumer is not None and _consumer_has_input_hooks(linear_consumer):
+        result = modulate(norm(x), shift, scale)
+        return (result, result.to(torch.bfloat16)) if also_bf16 else result
+    out_dtype = x.dtype
+    if (
+        linear_consumer is not None
+        and x.is_cuda and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+    ):
+        out_dtype = torch.bfloat16
+    return _apply_adaln(x, shift, scale, norm.eps, out_dtype, also_bf16)
+
+
+class _SharedSiluValue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, c, value):
+        ctx.save_for_backward(c)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad):
+        (c,) = ctx.saved_tensors
+        # Keep the separate SiLU backward for each consumer and its original
+        # rounding before contributions to c are added.
+        return torch.ops.aten.silu_backward(grad, c), None
+
+
+def precompute_modulation_silu(c):
+    if (
+        type(c) is not torch.Tensor or not c.is_cuda or torch.jit.is_tracing()
+        or c.is_inference()
+        or torch.autograd.forward_ad._current_level >= 0
+        or (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and _ARE_FUNCTORCH_TRANSFORMS_ACTIVE())
+        or (_IS_FUNCTIONAL_TENSOR is not None and _IS_FUNCTIONAL_TENSOR(c))
+        or (_get_current_dispatch_mode is not None and _get_current_dispatch_mode() is not None)
+        or (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and _IS_TORCH_FUNCTION_MODE_ENABLED())
+    ):
+        return None
+    return F.silu(c.detach()), c._version
+
+
+def modulation_from_condition(module, c, c_silu):
+    if (
+        c_silu is not None and type(module) is nn.Sequential and len(module) == 2
+        and type(module[0]) is nn.SiLU and not module[0].inplace
+        and type(module[1]) is nn.Linear
+        and not any(has_module_hooks(part) for part in (module, module[0], module[1]))
+        and "forward" not in module.__dict__ and "forward" not in module[0].__dict__
+        and "forward" not in module[1].__dict__
+        and not c.is_inference() and c_silu[1] == c._version
+    ):
+        value = _SharedSiluValue.apply(c, c_silu[0]) if torch.is_grad_enabled() and c.requires_grad else c_silu[0]
+        return module[1](value)
+    return module(c)
+
+
+_ADDMM_GELU_LOCK = threading.Lock()
+_ADDMM_GELU_SUPPORT = {}
+_ADDMM_GELU_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def cache_linear_gelu_weights():
+    previous = getattr(_ADDMM_GELU_LOCAL, "weights", None)
+    if previous is not None:
+        yield
+        return
+    _ADDMM_GELU_LOCAL.weights = {}
+    try:
+        yield
+    finally:
+        _ADDMM_GELU_LOCAL.weights = None
+
+
+def _linear_gelu_parameters(linear, dtype):
+    bias, weight = linear.bias, linear.weight
+    cache = getattr(_ADDMM_GELU_LOCAL, "weights", None)
+    if cache is None or weight.is_inference() or bias.is_inference():
+        return bias.to(dtype), weight.to(dtype).T
+    stream = torch.cuda.current_stream(weight.device).cuda_stream if weight.is_cuda else None
+    key = linear, dtype, stream
+    version = tuple((t._version, t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) for t in (bias, weight))
+    entry = cache.get(key)
+    if entry is None or entry[0] is not bias or entry[1] is not weight or entry[2] != version:
+        entry = cache[key] = (bias, weight, version, bias.to(dtype), weight.to(dtype).T)
+    return entry[3], entry[4]
+
+
+def _check_addmm_tanh_gelu(device, dtype):
+    key = (device, dtype)
+    with _ADDMM_GELU_LOCK:
+        if key not in _ADDMM_GELU_SUPPORT:
+            try:
+                with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                    # Identity weights and multiples of 1/32 make the biased
+                    # accumulator exact in both low-precision dtypes.
+                    pre = (torch.arange(256, device=device).view(16, 16) % 161 - 80).to(dtype) / 32
+                    bias = torch.arange(1, 17, device=device).to(dtype) / 32
+                    x = pre - bias
+                    weight = torch.eye(16, device=device, dtype=dtype)
+                    actual = torch.ops.aten._addmm_activation(bias, x, weight.T, use_gelu=True)
+                    ref_tanh = F.gelu(pre, approximate="tanh")
+                    ref_erf = F.gelu(pre, approximate="none")
+                    lower = torch.nextafter(ref_tanh, torch.full_like(ref_tanh, -torch.inf))
+                    upper = torch.nextafter(ref_tanh, torch.full_like(ref_tanh, torch.inf))
+                    within_one_ulp = ((lower <= actual) & (actual <= upper)).all()
+                    actual_f32 = actual.float()
+                    tanh_error = (actual_f32 - ref_tanh.float()).abs().max()
+                    erf_error = (actual_f32 - ref_erf.float()).abs().max()
+                    supported = bool(within_one_ulp & (tanh_error < erf_error))
+            except (RuntimeError, NotImplementedError, AttributeError):
+                supported = False
+            _ADDMM_GELU_SUPPORT[key] = supported
+        return _ADDMM_GELU_SUPPORT[key]
+
+
+def linear_tanh_gelu(linear, activation, x):
+    if (
+        x.is_cuda and not torch.is_grad_enabled() and x.dtype in (torch.bfloat16, torch.float16)
+        and type(x) is torch.Tensor and type(linear) is nn.Linear and type(activation) is nn.GELU
+        and x.numel() > 0 and activation.approximate == "tanh" and linear.bias is not None
+        and (
+            linear.weight.dtype == linear.bias.dtype == x.dtype
+            or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == x.dtype)
+        )
+        and not has_module_hooks(linear) and not has_module_hooks(activation)
+        and "forward" not in linear.__dict__ and "forward" not in activation.__dict__
+        and os.environ.get("PROMOE_FUSED_ADDMM_GELU", "1").strip() != "0"
+        and torch.autograd.forward_ad._current_level < 0
+        and not torch.jit.is_tracing()
+        and not (_ARE_FUNCTORCH_TRANSFORMS_ACTIVE is not None and _ARE_FUNCTORCH_TRANSFORMS_ACTIVE())
+        and not (_IS_TORCH_FUNCTION_MODE_ENABLED is not None and _IS_TORCH_FUNCTION_MODE_ENABLED())
+        and (_get_current_dispatch_mode is None or _get_current_dispatch_mode() is None)
+        and not (_IS_FUNCTIONAL_TENSOR is not None and _IS_FUNCTIONAL_TENSOR(x))
+        and _check_addmm_tanh_gelu(x.device, x.dtype)
+    ):
+        with torch.autocast("cuda", enabled=False):
+            bias, weight_t = _linear_gelu_parameters(linear, x.dtype)
+            out = torch.ops.aten._addmm_activation(
+                bias, x.reshape(-1, x.shape[-1]), weight_t,
+                use_gelu=True,
+            )
+        return out.reshape(*x.shape[:-1], linear.out_features)
+    return activation(linear(x))
 
 
 #################################################################################
@@ -306,7 +496,7 @@ class FinalLayer(nn.Module):
 
     def forward(self, x, c):
         shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
-        x = modulate(self.norm_final(x), shift, scale)
+        x = adaln_modulate(self.norm_final, x, shift, scale, linear_consumer=self.linear)
         x = self.linear(x)
         return x
 
