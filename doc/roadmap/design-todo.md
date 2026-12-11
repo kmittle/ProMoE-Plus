@@ -33,7 +33,7 @@
 
 四组均使用 4 卡、seed 0、CFG 融合参考。各 checkpoint 以 250 步采样，CFG 1.0
 和 1.5 各评 50K。300K 两档 FID 分别严格低于 30.86 和 9.73 才续训同一实验至 500K。
-[启动索引（已并入 2026_12_06）](../../scripts/_run_times/2026_12_06/commands.md)
+[启动索引](../../scripts/_run_times/2026_12_06/commands.md)（其中 `delta_tanh1_zm` 与 `delta_tanh2_zm` 在 `2026_12_06` 启动；未启动的 `delta_tanh2_zm_ref_dwconv3` 与 `delta_tanh2_zm_token_input` 已从 `2026_12_06` 移除，改在 [2026_12_11 启动索引](../../scripts/_run_times/2026_12_11/commands.md) 中以 `ref_vel_no_corr` 为底座单变量验证 `ref_dwconv3` 与 `token_input`）
 
 ## 采样首步 corrector 与参考侧 null-class 扫描（2026-12-03）
 
@@ -49,7 +49,7 @@ estimated teacher 新增 0.35 / 0.5 / 0.75。按同概率比较两类 teacher，
 比较 null-class 替换概率。均保留 t=1000 的学生参考置零、detach-base KL 和默认首步
 采样路径。4 卡运行，300K 和 500K 以 250 步采样、CFG 1.0 和 1.5 各评 50K。
 只有 300K 双档 FID 分别严格低于 30.86 和 9.73 才续训到 500K。
-[启动索引](../../scripts/_run_times/2026_12_03/commands.md)（其中 8 组训练因卡到期中断，续训入口已统一收录于 [2026_12_06 启动索引](../../scripts/_run_times/2026_12_06/commands.md)）
+[启动索引](../../scripts/_run_times/2026_12_03/commands.md)（其中 8 组训练因卡到期中断：已完成续训的 4 组 `clean` 0.5/0.75 与 `estimated` 0.35/0.5 入口保留在 [2026_12_06 启动索引](../../scripts/_run_times/2026_12_06/commands.md)，其余 4 组待续跑/补评入口 `clean` 0.1/0.25/0.35 与 `estimated` 0.75 已迁入 [2026_12_11 启动索引](../../scripts/_run_times/2026_12_11/commands.md)）
 
 ## 参考侧 null-class dropout（2026-11-25，方案 A）
 

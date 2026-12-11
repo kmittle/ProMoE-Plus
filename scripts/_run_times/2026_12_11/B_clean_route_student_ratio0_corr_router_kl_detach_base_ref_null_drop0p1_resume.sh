@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Resume the same run as scripts/_run_times/2026_12_03/B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1.sh.
 # Checkpoints: outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1/checkpoints/
-# Date group: 2026_12_06   GPUs needed: 4
+# Date group: 2026_12_11   GPUs needed: 4
 # Claims 4 idle GPU(s) in id order and hands them to the semantic script,
 # so this runs unchanged on a 4-GPU or an 8-GPU machine.  A GPU counts as idle
 # when its used memory is under PROMOE_GPU_IDLE_MAX_MIB (100 by default, which

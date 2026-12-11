@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、原型余弦 token 路由、shared expert 与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_drop0p25（同概率 0.25 的全零参考）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 原实验续跑补评 / Same-run resume。12 月 11 日入口固定 PROMOE_RESUME=1、PROMOE_PIN_RESUME_CHECKPOINT=0，4 卡续跑 2026_12_03 同桶实验。300K 训练与双档评估（24.65/7.44）、500K 训练（ckpt_step_500000.pth）、500K CFG 1.0 评估（18.69）及 500K CFG 1.5 采样（50,176/50,000）均已完成，仅缺 500K CFG 1.5 评估报告。入口自动复核 300K 门槛、跳过已保存的 500K 训练与已有完整图片批次的采样，并执行 500K 两档 CFG 评估（会重评并覆盖既有 CFG 1.0 报告，同时补齐 CFG 1.5 报告）。latent 默认沿用 /mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz。
+2. 真实干净图 teacher与 null-class 参考 / Real-clean teacher with null-class references。保留 KL detach-base，学生以 0.25 概率在同一 x_prev 上用 UNCOND_LABEL=1000 速度生成参考并保留 sigma_ref，当前 t=1000 优先置零；teacher 从真实干净 latent 生成 t=0 路由目标。
+3. 阶段 / Stages。复核 300K 门槛并跳过已完成的 500K 训练与已生成样本，重评 500K CFG 1.0 并补齐 CFG 1.5 评估。评估使用默认首步路由与 CFG 融合参考、250 步采样，CFG 1.0 和 1.5 各评 50K 张。

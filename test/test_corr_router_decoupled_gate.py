@@ -146,7 +146,7 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
         expected_from_log_gap["DiT_B_config"]["corr_router_config"]["reference_velocity_use_corrector"] = False
         self.assertEqual(_load_yaml(REF_LOG_GAP_YAML), expected_from_log_gap)
 
-        # Verify wrappers, commands.md (sorted, exact per-row pairing), semantic scripts, and descriptions.
+        # Verify wrappers, commands.md (prioritized launch order, exact per-row pairing), semantic scripts, and descriptions.
         commands_lines = [
             line.strip()
             for line in (RUN_DIR / "commands.md").read_text(encoding="utf-8").splitlines()
@@ -160,36 +160,67 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
             self.assertEqual(len(cells), 4, row)
             data_rows.append(cells)
         expected_suffixes = tuple(suf for suf, _, _ in expected_variants)
-        self.assertEqual(len(data_rows), len(expected_suffixes))
-        launch_cmds = [cells[2] for cells in data_rows]
-        self.assertEqual(launch_cmds, sorted(launch_cmds), "commands.md rows must be sorted by wrapper filename")
-
         prefix = "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr"
-        expected_stems = [f"{prefix}_{suf}" for suf in expected_suffixes]
-        actual_wrappers = sorted(p.name for p in RUN_DIR.glob("*.sh"))
-        self.assertEqual(actual_wrappers, [f"{stem}.sh" for stem in expected_stems])
-        actual_descs = sorted(p.name for p in RUN_DIR.glob("*-describe.txt"))
-        self.assertEqual(actual_descs, [f"{stem}-describe.txt" for stem in expected_stems])
+        new_ablation_stems = [f"{prefix}_{suf}" for suf in expected_suffixes]
+        moved_resume_stems = [
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1_resume",
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_resume",
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p35_resume",
+            "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p75_resume",
+        ]
+        expected_priority_stems = [
+            f"{prefix}_log_gap",
+            f"{prefix}_decoupled_gate_tanh2",
+            "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p75_resume",
+            f"{prefix}_token_input",
+            f"{prefix}_ref_dwconv3",
+            f"{prefix}_delta_tanh2",
+            f"{prefix}_delta_tanh1",
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1_resume",
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_resume",
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p35_resume",
+        ]
+        all_expected_stems = sorted(new_ablation_stems + moved_resume_stems)
+        self.assertEqual(sorted(expected_priority_stems), all_expected_stems)
+        self.assertEqual(len(data_rows), len(all_expected_stems))
+        launch_cmds = [cells[2] for cells in data_rows]
+        self.assertEqual(
+            launch_cmds,
+            [f"bash scripts/_run_times/2026_12_11/{stem}.sh" for stem in expected_priority_stems],
+            "commands.md rows must match the prioritized launch order",
+        )
 
-        for cells, stem in zip(data_rows, expected_stems):
+        actual_wrappers = sorted(p.name for p in RUN_DIR.glob("*.sh"))
+        self.assertEqual(actual_wrappers, [f"{stem}.sh" for stem in all_expected_stems])
+        actual_descs = sorted(p.name for p in RUN_DIR.glob("*-describe.txt"))
+        self.assertEqual(actual_descs, [f"{stem}-describe.txt" for stem in all_expected_stems])
+
+        row_by_cmd = {cells[2]: cells for cells in data_rows}
+        for stem in all_expected_stems:
+            cmd = f"bash scripts/_run_times/2026_12_11/{stem}.sh"
+            self.assertIn(cmd, row_by_cmd)
+            cells = row_by_cmd[cmd]
+            base_stem = stem[:-len("_resume")] if stem.endswith("_resume") else stem
             wrapper = RUN_DIR / f"{stem}.sh"
             desc = RUN_DIR / f"{stem}-describe.txt"
-            semantic = REPO_ROOT / "scripts" / "corr_router" / f"run_{stem}_train_sample_eval.sh"
+            semantic = REPO_ROOT / "scripts" / "corr_router" / f"run_{base_stem}_train_sample_eval.sh"
             self.assertTrue(wrapper.is_file(), wrapper)
             self.assertTrue(desc.is_file(), desc)
             self.assertTrue(semantic.is_file(), semantic)
             self.assertEqual(cells[1], "repa")
-            self.assertEqual(cells[2], f"bash scripts/_run_times/2026_12_11/{stem}.sh")
-            self.assertEqual(cells[3], f"outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_{stem}/")
+            self.assertEqual(cells[3], f"outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_{base_stem}/")
             wrapper_text = wrapper.read_text(encoding="utf-8")
             self.assertIn("promoe_claim_gpus 4", wrapper_text)
-            self.assertIn(f'exec bash "${{REPO_ROOT}}/scripts/corr_router/run_{stem}_train_sample_eval.sh"', wrapper_text)
+            self.assertIn("# Date group: 2026_12_11", wrapper_text)
+            self.assertIn(f'exec bash "${{REPO_ROOT}}/scripts/corr_router/run_{base_stem}_train_sample_eval.sh"', wrapper_text)
+            if stem.endswith("_resume"):
+                self.assertIn("export PROMOE_RESUME=1", wrapper_text)
             semantic_text = semantic.read_text(encoding="utf-8")
-            self.assertIn(f'CONFIG="configs/004_ProMoE_{stem}.yaml"', semantic_text)
-            self.assertIn(f'LOG="${{REPO_ROOT}}/logs/log_{stem}_train_sample_eval.log"', semantic_text)
+            self.assertIn(f'CONFIG="configs/004_ProMoE_{base_stem}.yaml"', semantic_text)
+            self.assertIn(f'LOG="${{REPO_ROOT}}/logs/log_{base_stem}_train_sample_eval.log"', semantic_text)
             desc_text = desc.read_text(encoding="utf-8")
             self.assertIn(f"实验 / Experiment: {stem}", desc_text)
-            self.assertIn(f"config: configs/004_ProMoE_{stem}.yaml", desc_text)
+            self.assertIn(f"config: configs/004_ProMoE_{base_stem}.yaml", desc_text)
 
     def test_all_six_2026_12_11_variants_run_train_and_sample_with_ref_vel_no_corr(self):
         x, timestep, z, noise, sigma = h.batch()
