@@ -1,0 +1,5 @@
+| 实验描述 | git分支 | 启动命令 | 输出位置 |
+|---|---|---|---|
+| 路由与 FFN 门控双头解耦（路由头无界仅受 KL 监督，12 维 FFN 门控头 tanh α=2.0 不参与路由与本层 KL），300K 双 FID 达标后续训 500K（4 卡） | repa | bash scripts/_run_times/2026_12_11/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_decoupled_gate_tanh2.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_decoupled_gate_tanh2/ |
+| delta 仅做 tanh 限幅（α=1.0）不做零均值去中心化，300K 双 FID 达标后续训 500K（4 卡） | repa | bash scripts/_run_times/2026_12_11/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1/ |
+| delta 仅做 tanh 限幅（α=2.0）不做零均值去中心化，300K 双 FID 达标后续训 500K（4 卡） | repa | bash scripts/_run_times/2026_12_11/B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2/ |

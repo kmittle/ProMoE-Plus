@@ -214,7 +214,7 @@ class _ReferenceStepPlan:
 
 CORR_ROUTER_CONFIG_KEYS = ("hidden_dim", "skip_intervals", "no_reference_prob")
 CURRENT_REFERENCE_MODES = ("current", "current_history", "current_refined")
-GATE_SCORE_SOURCES = ("corrected", "base")
+GATE_SCORE_SOURCES = ("corrected", "base", "decoupled")
 REFERENCE_TIME_MODES = ("sigma_ref", "log_gap")
 LOG_GAP_EMBED_DIM = 66
 # The conference block sends the dropped class label to the unconditional expert.
@@ -316,6 +316,42 @@ def _require_int(value, name):
     return value
 
 
+def _validate_optional_positive_bound(value, key_name):
+    if value is None:
+        return None
+    error = f"corr_router_config.{key_name} must be None or a positive finite real number"
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(error)
+    try:
+        bound = float(value)
+    except OverflowError as exc:
+        raise ValueError(error) from exc
+    if not math.isfinite(bound) or bound <= 0.0:
+        raise ValueError(error)
+    return bound
+
+
+def _apply_tanh_bound(values, bound):
+    values = values.float()
+    if 1e-12 <= bound <= 1e12:
+        return (bound * torch.tanh(values / bound)).float()
+    # Clamp bound into [1e-100, 1e100] before float64 evaluation: for every
+    # float32 input and upstream gradient (min subnormal ~1.4e-45, max finite
+    # ~3.4e38, plus +/-inf), clamping beyond this range is bit-identical in
+    # float32 forward outputs and exact in 1st/2nd derivatives (including +/-inf
+    # saturation and max-scale double-backward where 2 * max^3 / b^2 < 1e-84),
+    # while keeping b, b^2, 1/b, grad*b, and grad/b strictly normal in float64
+    # across backward, JVP, vmap, hessian, compile, and strict export.
+    v64 = values.double()
+    b_eff = min(max(bound, 1e-100), 1e100)
+    return (b_eff * torch.tanh(v64 / b_eff)).float()
+
+
+def _zero_grad_scalar(tensor):
+    """Zero-copy empty-slice reduction: attaches a DDP graph edge without overflowing fwd or bwd."""
+    return tensor.unsqueeze(0)[:0].sum()
+
+
 def parse_corr_router_config(corr_router_config):
     """Validate required settings, reference construction and input ablations."""
     if corr_router_config is None:
@@ -330,7 +366,7 @@ def parse_corr_router_config(corr_router_config):
         "zero_reference_at_t1000", "reference_dropout_mode",
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
         "reference_velocity_use_corrector",
-        "gate_score_source", "reference_time_mode",
+        "gate_score_source", "gate_delta_bound", "reference_time_mode",
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
@@ -412,17 +448,10 @@ def parse_corr_router_config(corr_router_config):
             f"{REFERENCE_TIME_MODES} and must be a string"
         )
 
-    delta_bound = config.get("delta_bound")
-    if delta_bound is not None:
-        error = "corr_router_config.delta_bound must be None or a positive finite real number"
-        if isinstance(delta_bound, bool) or not isinstance(delta_bound, Real):
-            raise ValueError(error)
-        try:
-            delta_bound = float(delta_bound)
-        except OverflowError as exc:
-            raise ValueError(error) from exc
-        if not math.isfinite(delta_bound) or delta_bound <= 0.0:
-            raise ValueError(error)
+    delta_bound = _validate_optional_positive_bound(config.get("delta_bound"), "delta_bound")
+    gate_delta_bound = _validate_optional_positive_bound(config.get("gate_delta_bound"), "gate_delta_bound")
+    if gate_delta_bound is not None and gate_score_source != "decoupled":
+        raise ValueError("corr_router_config.gate_delta_bound requires gate_score_source: decoupled")
     return {
         "hidden_dim": hidden_dim,
         "skip_intervals": skip_intervals,
@@ -433,6 +462,7 @@ def parse_corr_router_config(corr_router_config):
         "reference_mode": reference_mode,
         "delta_bound": delta_bound,
         "gate_score_source": gate_score_source,
+        "gate_delta_bound": gate_delta_bound,
         "reference_time_mode": reference_time_mode,
         **flags,
     }
@@ -454,21 +484,31 @@ class RoutingCorrector(nn.Module):
     def __init__(self, hidden_size, num_routed_experts, hidden_dim,
                  use_reference_embedding=True, use_score_input=True, *,
                  delta_bound=None, delta_zero_mean=False, use_token_input=False,
-                 reference_time_mode="sigma_ref"):
+                 reference_time_mode="sigma_ref",
+                 use_gate_head=False, gate_delta_bound=None):
         super().__init__()
         if reference_time_mode not in REFERENCE_TIME_MODES:
             raise ValueError(f"unknown corr_router reference time mode {reference_time_mode!r}")
+        if not isinstance(use_gate_head, bool):
+            raise ValueError("use_gate_head must be a boolean")
+        delta_bound = _validate_optional_positive_bound(delta_bound, "delta_bound")
+        gate_delta_bound = _validate_optional_positive_bound(gate_delta_bound, "gate_delta_bound")
+        if gate_delta_bound is not None and not use_gate_head:
+            raise ValueError("corr_router_config.gate_delta_bound requires gate_score_source: decoupled")
         self.use_reference_embedding = use_reference_embedding
         self.use_score_input = use_score_input
         self.delta_bound = delta_bound
         self.delta_zero_mean = delta_zero_mean
         self.reference_time_mode = reference_time_mode
+        self.use_gate_head = use_gate_head
+        self.gate_delta_bound = gate_delta_bound
         self.reference_proj = nn.Linear(hidden_size, hidden_dim)
         self.score_proj = nn.Linear(num_routed_experts, hidden_dim, bias=False)
         self.condition_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
         reference_time_dim = hidden_size if reference_time_mode == "sigma_ref" else LOG_GAP_EMBED_DIM
         self.reference_sigma_proj = nn.Linear(reference_time_dim, hidden_dim, bias=False)
         self.out = nn.Linear(hidden_dim, num_routed_experts)
+        self.gate_out = nn.Linear(hidden_dim, num_routed_experts) if use_gate_head else None
         self.token_proj = nn.Linear(hidden_size, hidden_dim, bias=False) if use_token_input else None
 
     @torch.no_grad()
@@ -486,12 +526,17 @@ class RoutingCorrector(nn.Module):
                 linear.bias.zero_()
         self.out.weight.zero_()
         self.out.bias.zero_()
+        if self.gate_out is not None:
+            self.gate_out.weight.zero_()
+            self.gate_out.bias.zero_()
 
     def sample_hidden(self, condition, reference_sigma_embed):
         """The per-sample part of the hidden layer, (N, hidden_dim)."""
         return self.condition_proj(condition) + self.reference_sigma_proj(reference_sigma_embed)
 
-    def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None):
+    def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None, *, return_gate=False):
+        if return_gate and self.gate_out is None:
+            raise ValueError("return_gate requires use_gate_head=True")
         # Mask the entire input, including reference positional information.
         # Keep the projections in the graph (zero weight gradients) for DDP;
         # their parameters, initialization and the reference bias stay intact.
@@ -504,34 +549,32 @@ class RoutingCorrector(nn.Module):
             if hidden_tokens is None:
                 raise ValueError("use_token_input requires hidden_tokens")
             hidden = hidden + self.token_proj(hidden_tokens)
+        act = F.silu(hidden)
         if self.delta_bound is None and not self.delta_zero_mean:
-            return self.out(F.silu(hidden))
-
-        delta = self.out(F.silu(hidden)).float()
-        limits = torch.finfo(delta.dtype)
-        if self.delta_bound is not None:
-            bound = self.delta_bound
-            # Keep valid bounds outside the normal float32 range from turning
-            # into zero or infinity during the division or multiplication.
-            if not limits.tiny <= bound <= limits.max:
-                delta = delta.double()
-                # A CUDA host-scalar division can multiply by 1 / bound.
-                # A device scalar also handles bounds with an infinite reciprocal.
-                bound = delta.new_tensor(bound)
-            delta = (bound * torch.tanh(delta / bound)).float()
-        if self.delta_zero_mean:
-            mean = delta.mean(dim=-1, keepdim=True)
-            if self.delta_bound is None or self.delta_bound >= limits.max / (2 * delta.shape[-1]):
-                # The float32 reduction can overflow even if the mean fits.
-                values = delta.detach()
-                scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-                scaled_mean = (values / scale).mean(dim=-1, keepdim=True) * scale
-                # Give the fallback the same averaging derivative without
-                # multiplying the upstream gradient by the large scale.
-                mean_gradient = (delta - values).mean(dim=-1, keepdim=True)
-                mean = torch.where(torch.isfinite(mean), mean, scaled_mean + mean_gradient)
-            delta = delta - mean
-        return delta
+            delta = self.out(act)
+        else:
+            delta = self.out(act).float()
+            limits = torch.finfo(delta.dtype)
+            if self.delta_bound is not None:
+                delta = _apply_tanh_bound(delta, self.delta_bound)
+            if self.delta_zero_mean:
+                mean = delta.mean(dim=-1, keepdim=True)
+                if self.delta_bound is None or self.delta_bound >= limits.max / (2 * delta.shape[-1]):
+                    # The float32 reduction can overflow even if the mean fits.
+                    values = delta.detach()
+                    scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+                    scaled_mean = (values / scale).mean(dim=-1, keepdim=True) * scale
+                    # Give the fallback the same averaging derivative without
+                    # multiplying the upstream gradient by the large scale.
+                    mean_gradient = (delta - values).mean(dim=-1, keepdim=True)
+                    mean = torch.where(torch.isfinite(mean), mean, scaled_mean + mean_gradient)
+                delta = delta - mean
+        if not return_gate:
+            return delta
+        gate_delta = self.gate_out(act)
+        if self.gate_delta_bound is not None:
+            gate_delta = _apply_tanh_bound(gate_delta, self.gate_delta_bound)
+        return delta, gate_delta
 
 
 class CorrRouterBlockMixin:
@@ -547,6 +590,7 @@ class CorrRouterBlockMixin:
     last_corr_bins = None
     last_corr_extrema = None
     gate_score_source = "corrected"
+    gate_delta_bound = None
 
     @property
     def _corr_context(self):
@@ -574,7 +618,8 @@ class CorrRouterBlockMixin:
 
     def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
                          *, delta_bound=None, delta_zero_mean=False, use_token_input=False,
-                         gate_score_source="corrected", reference_time_mode="sigma_ref"):
+                         gate_score_source="corrected", gate_delta_bound=None,
+                         reference_time_mode="sigma_ref"):
         if self.router_weight_mode != "identity":
             raise ValueError("corr_router needs router_weight_mode: identity (the gate is the corrected score)")
         if self.phase_metric is not None:
@@ -587,6 +632,9 @@ class CorrRouterBlockMixin:
             raise ValueError("corr_router needs use_uncond_expert: True (dropped labels go to the uncond expert)")
         if gate_score_source not in GATE_SCORE_SOURCES:
             raise ValueError(f"unknown corr_router gate score source {gate_score_source!r}")
+        gate_delta_bound = _validate_optional_positive_bound(gate_delta_bound, "gate_delta_bound")
+        if gate_delta_bound is not None and gate_score_source != "decoupled":
+            raise ValueError("corr_router_config.gate_delta_bound requires gate_score_source: decoupled")
         # Built inside fork_rng and initialised from ``generator``: adding the
         # corrector leaves the global RNG, and with it every later draw,
         # exactly as the conference model leaves it.
@@ -596,9 +644,12 @@ class CorrRouterBlockMixin:
                 use_reference_embedding=use_reference_embedding, use_score_input=use_score_input,
                 delta_bound=delta_bound, delta_zero_mean=delta_zero_mean, use_token_input=use_token_input,
                 reference_time_mode=reference_time_mode,
+                use_gate_head=(gate_score_source == "decoupled"),
+                gate_delta_bound=gate_delta_bound,
             )
         self.corrector.reset_parameters(generator)
         self.gate_score_source = gate_score_source
+        self.gate_delta_bound = gate_delta_bound
 
     def set_corr_context(self, context, record=False):
         """Enter a pass with corrector inputs ``context`` (a dict built by the model), or leave it (``None``)."""
@@ -647,17 +698,31 @@ class CorrRouterBlockMixin:
             input_norm = F.normalize(conditional_tokens, p=2, dim=1)
             cluster_norm = F.normalize(self.cluster_centers, p=2, dim=1)
             cos_sim = input_norm @ cluster_norm.T
+            use_decoupled_gate = self.gate_score_source == "decoupled"
+            gate_delta = None
+            corr_gate_delta = None
+            prefix_token_count = 0
             if corrector_batch_limit is None:
                 correction_context = context
                 if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
                     correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
-                delta = self._correction_for_images(
-                    cos_sim,
-                    partition.cond_image_idx,
-                    seq_len,
-                    correction_context,
-                    all_cond=partition.all_cond,
-                )
+                if use_decoupled_gate:
+                    delta, gate_delta = self._correction_for_images(
+                        cos_sim,
+                        partition.cond_image_idx,
+                        seq_len,
+                        correction_context,
+                        all_cond=partition.all_cond,
+                        return_gate=True,
+                    )
+                else:
+                    delta = self._correction_for_images(
+                        cos_sim,
+                        partition.cond_image_idx,
+                        seq_len,
+                        correction_context,
+                        all_cond=partition.all_cond,
+                    )
                 routing_scores = cos_sim + delta.to(cos_sim.dtype)
             else:
                 prefix_cond_count = partition.prefix_cond_count
@@ -671,13 +736,23 @@ class CorrRouterBlockMixin:
                             **context,
                             "hidden_tokens": conditional_tokens[:prefix_token_count].detach(),
                         }
-                    corr_delta = self._correction_for_images(
-                        corr_cos,
-                        prefix_cond_idx,
-                        seq_len,
-                        correction_context,
-                        all_cond=(prefix_cond_count == corrector_batch_limit),
-                    )
+                    if use_decoupled_gate:
+                        corr_delta, corr_gate_delta = self._correction_for_images(
+                            corr_cos,
+                            prefix_cond_idx,
+                            seq_len,
+                            correction_context,
+                            all_cond=(prefix_cond_count == corrector_batch_limit),
+                            return_gate=True,
+                        )
+                    else:
+                        corr_delta = self._correction_for_images(
+                            corr_cos,
+                            prefix_cond_idx,
+                            seq_len,
+                            correction_context,
+                            all_cond=(prefix_cond_count == corrector_batch_limit),
+                        )
                     if prefix_token_count == cos_sim.shape[0]:
                         routing_scores = corr_cos + corr_delta.to(cos_sim.dtype)
                     else:
@@ -690,6 +765,19 @@ class CorrRouterBlockMixin:
             topk_scores, topk_idx = torch.topk(routing_scores, k=self.top_k, dim=1)
             if self.gate_score_source == "base":
                 gate_scores = cos_sim.gather(1, topk_idx)
+            elif use_decoupled_gate:
+                if corrector_batch_limit is None:
+                    gate_scores = cos_sim.gather(1, topk_idx) + gate_delta.to(cos_sim.dtype).gather(1, topk_idx)
+                elif prefix_token_count == 0:
+                    gate_scores = topk_scores
+                elif prefix_token_count == cos_sim.shape[0]:
+                    gate_scores = cos_sim.gather(1, topk_idx) + corr_gate_delta.to(cos_sim.dtype).gather(1, topk_idx)
+                else:
+                    prefix_gate = (
+                        corr_cos.gather(1, topk_idx[:prefix_token_count])
+                        + corr_gate_delta.to(cos_sim.dtype).gather(1, topk_idx[:prefix_token_count])
+                    )
+                    gate_scores = torch.cat((prefix_gate, topk_scores[prefix_token_count:]), dim=0)
             else:
                 gate_scores = topk_scores
             if partition.all_cond:
@@ -710,11 +798,11 @@ class CorrRouterBlockMixin:
                 self._record_correction(
                     cos_sim, delta, gate_scores, topk_idx, None, seq_len, context, sample_index=sample_index
                 )
-            if self.gate_score_source == "base" and torch.is_grad_enabled():
-                # Base gates remove the FM path through delta. Keep a zero
-                # graph edge after the in-place gate assignment so DDP still
-                # sees every corrector parameter for an all-conditional batch.
-                router_weights = router_weights + 0.0 * delta.sum()
+            if self.gate_score_source in ("base", "decoupled") and torch.is_grad_enabled():
+                # Base and decoupled gates remove the FM path through route delta.
+                # An empty-slice sum keeps every route-head parameter in the DDP
+                # graph with exact zero gradients and zero FP16/BF16 overflow risk.
+                router_weights = router_weights + _zero_grad_scalar(delta).to(router_weights.dtype)
         else:
             router_weights = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=weights_dtype)
             expert_indices = torch.zeros(batch_size, seq_len, self.top_k, device=device, dtype=torch.long)
@@ -724,15 +812,19 @@ class CorrRouterBlockMixin:
             if torch.is_grad_enabled():
                 # No prototype-routed token here: keep the prototypes and the
                 # corrector in the graph with zero weight, since DDP expects a
-                # gradient for every parameter on every rank.
-                router_weights = router_weights + 0.0 * (
-                    self.cluster_centers.sum()
-                    + sum(parameter.sum() for parameter in self.corrector.parameters())
+                # gradient for every parameter on every rank without overflowing
+                # forward or backward reductions in FP16/BF16.
+                router_weights = router_weights + (
+                    _zero_grad_scalar(self.cluster_centers).to(router_weights.dtype)
+                    + sum(
+                        _zero_grad_scalar(parameter).to(router_weights.dtype)
+                        for parameter in self.corrector.parameters()
+                    )
                 )
                 # The DWConv is shared and reaches routing through this embedding.
                 reference_embed = context.get("reference_embed")
                 if reference_embed is not None and reference_embed.requires_grad:
-                    router_weights = router_weights + 0.0 * reference_embed.sum()
+                    router_weights = router_weights + _zero_grad_scalar(reference_embed).to(router_weights.dtype)
             if self._corr_record:
                 self.last_corr_bins = torch.zeros(len(CORR_BIN_ROWS), NUM_SIGMA_BINS, device=device)
                 self.last_corr_extrema = torch.tensor(
@@ -748,7 +840,16 @@ class CorrRouterBlockMixin:
             self._router_output = router_output
         return router_output
 
-    def _correction_for_images(self, cos_sim, cond_image_idx, seq_len, context, *, all_cond=False):
+    def _correction_for_images(
+        self,
+        cos_sim,
+        cond_image_idx,
+        seq_len,
+        context,
+        *,
+        all_cond=False,
+        return_gate=False,
+    ):
         sample_hidden = self.corrector.sample_hidden(context["condition"], context["reference_sigma_embed"])
         if all_cond:
             reference_embed = context["reference_embed"].reshape(-1, self.hidden_size)
@@ -764,6 +865,14 @@ class CorrRouterBlockMixin:
             .expand(-1, seq_len, -1)
             .reshape(-1, sample_hidden_cond.shape[-1])
         )
+        if return_gate:
+            return self.corrector(
+                reference_embed,
+                cos_sim.detach(),
+                sample_hidden_tokens,
+                hidden_tokens=context.get("hidden_tokens"),
+                return_gate=True,
+            )
         return self.corrector(
             reference_embed,
             cos_sim.detach(),
@@ -891,9 +1000,9 @@ class DiT(nn.Module):
         if num_classes != UNCOND_LABEL:
             raise ValueError(f"corr_router assumes {UNCOND_LABEL} classes: the dropped label is the uncond label")
         settings = parse_corr_router_config(corr_router_config)
-        if settings["gate_score_source"] == "base" and not self.allow_base_gate_score_source:
+        if settings["gate_score_source"] in ("base", "decoupled") and not self.allow_base_gate_score_source:
             raise ValueError(
-                "corr_router_config.gate_score_source: base requires the clean-route KL combination model"
+                f"corr_router_config.gate_score_source: {settings['gate_score_source']} requires the clean-route KL combination model"
             )
         if settings["reference_dropout_mode"] == "null_class" and not class_dropout_prob > 0:
             raise ValueError("reference_dropout_mode: null_class requires the null class embedding (class_dropout_prob > 0)")
@@ -945,6 +1054,7 @@ class DiT(nn.Module):
                 delta_zero_mean=settings["delta_zero_mean"],
                 use_token_input=settings["use_token_input"],
                 gate_score_source=settings["gate_score_source"],
+                gate_delta_bound=settings["gate_delta_bound"],
                 reference_time_mode=settings["reference_time_mode"],
             )
         self.skip_intervals = settings["skip_intervals"]
@@ -955,6 +1065,7 @@ class DiT(nn.Module):
         self.reference_mode = settings["reference_mode"]
         self.reference_velocity_use_corrector = settings["reference_velocity_use_corrector"]
         self.gate_score_source = settings["gate_score_source"]
+        self.gate_delta_bound = settings["gate_delta_bound"]
         self.reference_time_mode = settings["reference_time_mode"]
         # [reference images, prototype-routed images, summed sigma_ref - sigma
         # of the reference images] of the latest training step, for train.py.

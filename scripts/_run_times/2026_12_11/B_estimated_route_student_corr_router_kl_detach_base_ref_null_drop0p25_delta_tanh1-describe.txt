@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、静态原型余弦 token 路由、shared expert 与路由对比学习）；直接父变体 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1_zm 与总基线 B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 仅保留有界 tanh、去掉零均值去中心化 / Bounded tanh without zero-mean centering：在 `corr_router_config` 中设置 `delta_bound: 1.0` 且 `delta_zero_mean: false`（相对直接对照 `delta_tanh1_zm` 的唯一改动）。每个专家的路由修正量在 float32 下经 `1.0 * tanh(delta / 1.0)` 约束在 `[-1.0, 1.0]`，保留公共均值偏移自由度，避免去中心化强行耦合 FM 门控缩放与 KL 路由排序。
+2. 父配置保持不变 / Control parity：其余设置完全沿用父实验 `ProMoE_TC_B_clean_route_corr_router`（`teacher_input: estimated`、`align_detach_base: true`、`align_lam: 0.0005`、`reference_dropout_mode: null_class`、`no_reference_prob: 0.25`、`corr_reference_velocity: cfg`）；step 0 零初始化与原模型等价。
+3. 训练与评估 / Training and evaluation：4 卡自动分配、seed 0、global batch 256、lr 1e-4、workers 16，从零训练至 300K，输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1/。300K 和 500K 均以 250 步采样、CFG 1.0/1.5 各评 50K；300K 两档 FID 分别严格低于 30.86 与 9.73 后续训自身至 500K，resume 时复核门槛。
