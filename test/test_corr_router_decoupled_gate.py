@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+from easydict import EasyDict
 import torch
 import yaml
 
@@ -18,14 +19,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = REPO_ROOT / "configs"
 RUN_DIR = REPO_ROOT / "scripts" / "_run_times" / "2026_12_11"
 
-PARENT_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25.yaml"
-BASE_GATE_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_base_gate.yaml"
-TANH1_ZM_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1_zm.yaml"
-TANH2_ZM_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm.yaml"
+REF_VEL_NO_CORR_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr.yaml"
+LOG_GAP_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap.yaml"
 
-TANH1_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh1.yaml"
-TANH2_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2.yaml"
-DECOUPLED_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_decoupled_gate_tanh2.yaml"
+DECOUPLED_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_decoupled_gate_tanh2.yaml"
+TANH1_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_delta_tanh1.yaml"
+TANH2_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_delta_tanh2.yaml"
+REF_LOG_GAP_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_log_gap.yaml"
+REF_DWCONV3_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_ref_dwconv3.yaml"
+TOKEN_INPUT_YAML = CONFIGS / "004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_token_input.yaml"
 
 
 def _load_yaml(path: Path) -> dict:
@@ -97,45 +99,54 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "return_gate"):
             plain_corr(torch.zeros(2, 8), torch.zeros(2, 4), torch.zeros(2, 6), return_gate=True)
 
-    def test_three_new_yamls_have_strict_single_factor_differences_and_wrappers(self):
-        parent = _load_yaml(PARENT_YAML)
-        base_gate = _load_yaml(BASE_GATE_YAML)
-        tanh1_zm = _load_yaml(TANH1_ZM_YAML)
-        tanh2_zm = _load_yaml(TANH2_ZM_YAML)
-        tanh1 = _load_yaml(TANH1_YAML)
-        tanh2 = _load_yaml(TANH2_YAML)
-        decoupled = _load_yaml(DECOUPLED_YAML)
+    def test_six_2026_12_11_yamls_have_strict_single_factor_differences_and_wrappers(self):
+        anchor = _load_yaml(REF_VEL_NO_CORR_YAML)
+        log_gap_control = _load_yaml(LOG_GAP_YAML)
+        expected_variants = (
+            ("decoupled_gate_tanh2", DECOUPLED_YAML, {"gate_score_source": "decoupled", "gate_delta_bound": 2.0}),
+            ("delta_tanh1", TANH1_YAML, {"delta_bound": 1.0, "delta_zero_mean": False}),
+            ("delta_tanh2", TANH2_YAML, {"delta_bound": 2.0, "delta_zero_mean": False}),
+            ("log_gap", REF_LOG_GAP_YAML, {"reference_time_mode": "log_gap"}),
+            ("ref_dwconv3", REF_DWCONV3_YAML, {"use_reference_dwconv": True}),
+            ("token_input", TOKEN_INPUT_YAML, {"use_token_input": True}),
+        )
 
-        # delta_tanh1 vs delta_tanh1_zm: ONLY delta_zero_mean flips True -> False.
-        expected_tanh1 = copy.deepcopy(tanh1_zm)
-        expected_tanh1["DiT_B_config"]["corr_router_config"]["delta_zero_mean"] = False
-        self.assertEqual(tanh1, expected_tanh1)
+        # Each of the 6 YAMLs must differ from ref_vel_no_corr ONLY in its intended single-factor override.
+        for suf, ypath, overrides in expected_variants:
+            with self.subTest(yaml_variant=suf):
+                actual = _load_yaml(ypath)
+                expected = copy.deepcopy(anchor)
+                expected["DiT_B_config"]["corr_router_config"].update(overrides)
+                self.assertEqual(actual, expected)
+                # Ensure the real YAML clean_route_config + corr_router_config instantiate DiT cleanly.
+                tiny = clean_corr.DiT(
+                    input_size=4,
+                    patch_size=2,
+                    in_channels=4,
+                    hidden_size=8,
+                    depth=2,
+                    num_heads=2,
+                    mlp_ratio=2.0,
+                    num_classes=1000,
+                    MoE_config=EasyDict(
+                        dict(
+                            actual["DiT_B_config"]["MoE_config"],
+                            num_routed_experts=4,
+                            moe_intermediate_size=8,
+                            shared_expert_intermediate_size=8,
+                        )
+                    ),
+                    clean_route_config=actual["DiT_B_config"]["clean_route_config"],
+                    corr_router_config=actual["DiT_B_config"]["corr_router_config"],
+                )
+                self.assertFalse(tiny.reference_velocity_use_corrector)
 
-        # delta_tanh2 vs delta_tanh2_zm: ONLY delta_zero_mean flips True -> False.
-        expected_tanh2 = copy.deepcopy(tanh2_zm)
-        expected_tanh2["DiT_B_config"]["corr_router_config"]["delta_zero_mean"] = False
-        self.assertEqual(tanh2, expected_tanh2)
+        # Cross-check: ref_vel_no_corr_log_gap vs log_gap differs ONLY in reference_velocity_use_corrector=False.
+        expected_from_log_gap = copy.deepcopy(log_gap_control)
+        expected_from_log_gap["DiT_B_config"]["corr_router_config"]["reference_velocity_use_corrector"] = False
+        self.assertEqual(_load_yaml(REF_LOG_GAP_YAML), expected_from_log_gap)
 
-        # delta_tanh1 / delta_tanh2 vs parent: ONLY delta_bound and delta_zero_mean=False added.
-        for cfg_data, bound in ((tanh1, 1.0), (tanh2, 2.0)):
-            expected = copy.deepcopy(parent)
-            expected["DiT_B_config"]["corr_router_config"]["delta_bound"] = bound
-            expected["DiT_B_config"]["corr_router_config"]["delta_zero_mean"] = False
-            self.assertEqual(cfg_data, expected)
-
-        # decoupled_gate_tanh2 vs parent: ONLY gate_score_source=decoupled and gate_delta_bound=2.0 added.
-        expected_dec = copy.deepcopy(parent)
-        expected_dec["DiT_B_config"]["corr_router_config"]["gate_score_source"] = "decoupled"
-        expected_dec["DiT_B_config"]["corr_router_config"]["gate_delta_bound"] = 2.0
-        self.assertEqual(decoupled, expected_dec)
-
-        # decoupled_gate_tanh2 vs base_gate: ONLY gate_score_source and gate_delta_bound differ.
-        expected_dec_from_bg = copy.deepcopy(base_gate)
-        expected_dec_from_bg["DiT_B_config"]["corr_router_config"]["gate_score_source"] = "decoupled"
-        expected_dec_from_bg["DiT_B_config"]["corr_router_config"]["gate_delta_bound"] = 2.0
-        self.assertEqual(decoupled, expected_dec_from_bg)
-
-        # Verify wrappers, commands.md (sorted, exact per-row pairing), and descriptions exist and align.
+        # Verify wrappers, commands.md (sorted, exact per-row pairing), semantic scripts, and descriptions.
         commands_lines = [
             line.strip()
             for line in (RUN_DIR / "commands.md").read_text(encoding="utf-8").splitlines()
@@ -148,12 +159,19 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
             cells = [cell.strip() for cell in row.strip("|").split("|")]
             self.assertEqual(len(cells), 4, row)
             data_rows.append(cells)
-        expected_suffixes = ("decoupled_gate_tanh2", "delta_tanh1", "delta_tanh2")
+        expected_suffixes = tuple(suf for suf, _, _ in expected_variants)
         self.assertEqual(len(data_rows), len(expected_suffixes))
         launch_cmds = [cells[2] for cells in data_rows]
         self.assertEqual(launch_cmds, sorted(launch_cmds), "commands.md rows must be sorted by wrapper filename")
-        for cells, suf in zip(data_rows, expected_suffixes):
-            stem = f"B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_{suf}"
+
+        prefix = "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr"
+        expected_stems = [f"{prefix}_{suf}" for suf in expected_suffixes]
+        actual_wrappers = sorted(p.name for p in RUN_DIR.glob("*.sh"))
+        self.assertEqual(actual_wrappers, [f"{stem}.sh" for stem in expected_stems])
+        actual_descs = sorted(p.name for p in RUN_DIR.glob("*-describe.txt"))
+        self.assertEqual(actual_descs, [f"{stem}-describe.txt" for stem in expected_stems])
+
+        for cells, stem in zip(data_rows, expected_stems):
             wrapper = RUN_DIR / f"{stem}.sh"
             desc = RUN_DIR / f"{stem}-describe.txt"
             semantic = REPO_ROOT / "scripts" / "corr_router" / f"run_{stem}_train_sample_eval.sh"
@@ -163,6 +181,128 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
             self.assertEqual(cells[1], "repa")
             self.assertEqual(cells[2], f"bash scripts/_run_times/2026_12_11/{stem}.sh")
             self.assertEqual(cells[3], f"outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_{stem}/")
+            wrapper_text = wrapper.read_text(encoding="utf-8")
+            self.assertIn("promoe_claim_gpus 4", wrapper_text)
+            self.assertIn(f'exec bash "${{REPO_ROOT}}/scripts/corr_router/run_{stem}_train_sample_eval.sh"', wrapper_text)
+            semantic_text = semantic.read_text(encoding="utf-8")
+            self.assertIn(f'CONFIG="configs/004_ProMoE_{stem}.yaml"', semantic_text)
+            self.assertIn(f'LOG="${{REPO_ROOT}}/logs/log_{stem}_train_sample_eval.log"', semantic_text)
+            desc_text = desc.read_text(encoding="utf-8")
+            self.assertIn(f"实验 / Experiment: {stem}", desc_text)
+            self.assertIn(f"config: configs/004_ProMoE_{stem}.yaml", desc_text)
+
+    def test_all_six_2026_12_11_variants_run_train_and_sample_with_ref_vel_no_corr(self):
+        x, timestep, z, noise, sigma = h.batch()
+        ref_x0 = torch.randn(x.shape, generator=torch.Generator().manual_seed(9299), dtype=x.dtype)
+        ref_sigma = (sigma + 0.05).clamp(max=1.0)
+        variant_yamls = (
+            ("decoupled_gate_tanh2", DECOUPLED_YAML),
+            ("delta_tanh1", TANH1_YAML),
+            ("delta_tanh2", TANH2_YAML),
+            ("log_gap", REF_LOG_GAP_YAML),
+            ("ref_dwconv3", REF_DWCONV3_YAML),
+            ("token_input", TOKEN_INPUT_YAML),
+        )
+        for idx, (name, ypath) in enumerate(variant_yamls):
+            with self.subTest(variant=name):
+                yaml_cfg = _load_yaml(ypath)["DiT_B_config"]
+                corr_cfg = copy.deepcopy(yaml_cfg["corr_router_config"])
+                corr_cfg["hidden_dim"] = 16
+                clean_cfg = copy.deepcopy(yaml_cfg["clean_route_config"])
+                moe_cfg = EasyDict(
+                    dict(
+                        yaml_cfg["MoE_config"],
+                        num_routed_experts=4,
+                        moe_intermediate_size=32,
+                        shared_expert_intermediate_size=32,
+                    )
+                )
+                torch.manual_seed(9300 + idx)
+                model = _perturb_both_heads(
+                    h.perturb(
+                        clean_corr.DiT(
+                            **h.MODEL_KWARGS,
+                            MoE_config=moe_cfg,
+                            clean_route_config=clean_cfg,
+                            corr_router_config=corr_cfg,
+                        )
+                    )
+                ).train()
+                # Perturb optional dwconv too so eval reference sensitivity tests its active path.
+                if model.corr_ref_dwconv is not None:
+                    with torch.no_grad():
+                        gen_dw = torch.Generator().manual_seed(9200)
+                        model.corr_ref_dwconv.weight.copy_(
+                            torch.randn(model.corr_ref_dwconv.weight.shape, generator=gen_dw) * 0.25
+                        )
+
+                # Spy on _run to verify exact 4-pass semantics:
+                # 2 base ref-vel passes (phase=None), 1 base teacher at t=0 (phase='teacher'), 1 corrected student (phase='student').
+                pass_records = []
+                orig_run = model._run
+
+                def _spy_run(*args, **kwargs):
+                    ts_arg = kwargs.get("timestep") if "timestep" in kwargs else args[1]
+                    ref_arg = kwargs.get("reference") if "reference" in kwargs else (args[4] if len(args) >= 5 else None)
+                    phase = getattr(model.moe_blocks()[0], "_phase", None)
+                    pass_records.append((phase, bool(torch.all(ts_arg == 0)), ref_arg is not None))
+                    return orig_run(*args, **kwargs)
+
+                with mock.patch.object(model, "_run", side_effect=_spy_run):
+                    torch.manual_seed(h.DROPOUT_SEED)
+                    out = model(
+                        x, timestep, h.LABELS.clone(),
+                        clean_route_z=z, clean_route_noise=noise, clean_route_sigma=sigma,
+                        corr_router_sigma=sigma,
+                        corr_router_generator=torch.Generator().manual_seed(h.GENERATOR_SEED),
+                    )
+                self.assertEqual(
+                    pass_records,
+                    [
+                        (None, False, False),
+                        (None, False, False),
+                        ("teacher", True, False),
+                        ("student", False, True),
+                    ],
+                    f"{name}: unexpected 4-pass trace {pass_records}",
+                )
+                self.assertTrue(bool(torch.isfinite(out).all()))
+                out.pow(2).mean().backward()
+                missing_grads = [pname for pname, param in model.named_parameters() if param.requires_grad and param.grad is None]
+                self.assertEqual(missing_grads, [], f"{name}: missing grads on {missing_grads}")
+                for pname, param in model.named_parameters():
+                    if param.requires_grad:
+                        self.assertTrue(bool(torch.isfinite(param.grad).all()), f"non-finite grad on {pname}")
+                        if "corrector" in pname or "corr_ref_dwconv" in pname:
+                            self.assertGreater(
+                                param.grad.abs().max().item(), 0.0,
+                                f"{name}: zero grad on active corrector parameter {pname}",
+                            )
+
+                model.eval()
+                alt_sigma = (ref_sigma + 0.15).clamp(max=1.0)
+                with torch.no_grad():
+                    sample_out = model(
+                        x, timestep, h.LABELS.clone(),
+                        corr_reference_x0=ref_x0, corr_reference_sigma=ref_sigma,
+                    )
+                    sample_out_zero_x0 = model(
+                        x, timestep, h.LABELS.clone(),
+                        corr_reference_x0=torch.zeros_like(ref_x0), corr_reference_sigma=ref_sigma,
+                    )
+                    sample_out_alt_sigma = model(
+                        x, timestep, h.LABELS.clone(),
+                        corr_reference_x0=ref_x0, corr_reference_sigma=alt_sigma,
+                    )
+                self.assertTrue(bool(torch.isfinite(sample_out).all()))
+                self.assertFalse(
+                    torch.allclose(sample_out, sample_out_zero_x0),
+                    f"{name}: eval output ignored corr_reference_x0",
+                )
+                self.assertFalse(
+                    torch.allclose(sample_out, sample_out_alt_sigma),
+                    f"{name}: eval output ignored corr_reference_sigma",
+                )
 
 
 class NonCenteredTanhAndDecoupledGateBehaviorTests(unittest.TestCase):

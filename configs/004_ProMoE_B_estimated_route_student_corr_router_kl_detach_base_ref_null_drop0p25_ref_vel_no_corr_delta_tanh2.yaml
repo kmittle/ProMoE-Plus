@@ -1,5 +1,6 @@
-# Parent control: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25
-# Direct zero-mean control: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_delta_tanh2_zm.
+# Parent control: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr
+# Single-variable ablation on top of ref_vel_no_corr (reference_velocity_use_corrector: false):
+# Apply 2.0 * tanh(delta / 2.0) output bounding without zero-mean centering.
 # Fresh 300K -> dual-CFG FID gate (<30.86 / <9.73) -> own-run 500K -> eval.
 model_name: ProMoE_TC_B_clean_route_corr_router
 gpu_ids: [0, 1, 2, 3]  # placeholder: the wrapper claims idle GPUs at launch
@@ -44,6 +45,7 @@ DiT_B_config:
     previous_state_mode: model_velocity
     use_reference_embedding: true
     use_score_input: true
+    reference_velocity_use_corrector: false
     delta_bound: 2.0
     delta_zero_mean: false
   MoE_config:

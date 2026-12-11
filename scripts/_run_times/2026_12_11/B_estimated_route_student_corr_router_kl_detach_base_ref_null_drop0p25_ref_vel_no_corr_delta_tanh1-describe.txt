@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_delta_tanh1
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_delta_tanh1.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、静态原型余弦 token 路由、shared expert 与路由对比学习）；直接父变体 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr（estimated 教师、align_detach_base: true、null_class 参考概率 0.25、推断参考图关闭矫正器）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 仅做 tanh 幅值约束（α=1.0）、不去均值 / Bounded tanh without zero-mean centering：在父实验 `reference_velocity_use_corrector: false` 基础上，仅设置 `delta_bound: 1.0` 与 `delta_zero_mean: false`。每个 MoE block 的 `RoutingCorrector` 输出在 float32 下经 `delta = 1.0 * tanh(raw_delta / 1.0)` 限幅至 `[-1.0, 1.0]`，保留非零逐 token 均值（不再减去各专家均值），同时用于路由 `topk(s + delta)`、KL 对齐（`s.detach() + delta`）与 `identity` FFN 门控。
+2. 沿用无矫正器参考构造与单变量对照 / Pure-base reference path and single-variable control：训练预测参考图的两遍无梯度辅助前向保持 `reference=None`（走纯基础路由）；不改变 `use_reference_dwconv`、`use_token_input`、`reference_time_mode` 及 `gate_score_source: corrected`；`out` 零初始化保持 step 0 与基础 ProMoE-TC 等价。
+3. 训练与评估 / Training and evaluation：4 卡自动分配、seed 0、global batch 256、lr 1e-4、workers 16，从零训练至 300K，输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_delta_tanh1/。300K 与 500K 均以 250 步采样、CFG 1.0/1.5 各评 50K（`corr_reference_velocity: cfg`）；300K 两档 FID 严格低于 30.86 与 9.73 后续训自身至 500K，resume 时复核门槛。

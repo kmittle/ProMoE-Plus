@@ -1,7 +1,6 @@
-# Parent control: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25
-# Matched single-head / base-gate controls: delta_tanh2 and base_gate.
-# Decouple routing correction (unbounded, KL-only) from a per-expert tanh(alpha=2.0) FFN gate head
-# (excluded from routing and local KL; trained via the FFN output path by FM and downstream losses).
+# Parent controls: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr
+# and B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap.
+# Combine pure-base reference velocity (reference_velocity_use_corrector: false) with 66-d log-gap time encoding.
 # Fresh 300K -> dual-CFG FID gate (<30.86 / <9.73) -> own-run 500K -> eval.
 model_name: ProMoE_TC_B_clean_route_corr_router
 gpu_ids: [0, 1, 2, 3]  # placeholder: the wrapper claims idle GPUs at launch
@@ -46,8 +45,8 @@ DiT_B_config:
     previous_state_mode: model_velocity
     use_reference_embedding: true
     use_score_input: true
-    gate_score_source: decoupled
-    gate_delta_bound: 2.0
+    reference_velocity_use_corrector: false
+    reference_time_mode: log_gap
   MoE_config:
     num_routed_experts: 12
     moe_intermediate_size: 1536

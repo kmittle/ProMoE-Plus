@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_token_input
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_token_input.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、静态原型余弦 token 路由、shared expert 与路由对比学习）；直接父变体 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr（estimated 教师、align_detach_base: true、null_class 参考概率 0.25、推断参考图关闭矫正器）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 向矫正器输入当前 MoE 块 token / Current MoE-block token input to corrector：在父实验 `reference_velocity_use_corrector: false` 基础上，仅新增 `use_token_input: true`（不叠加 `delta_bound` / `delta_zero_mean`）。每个 MoE block 的 `RoutingCorrector` 增加无偏置线性投影 `token_proj: Linear(hidden_size, 256)`，将当前 MoE 块经 `detach()` 后的条件输入 token 特征投影并加到隐层 `hidden` 中，使矫正器同时结合跨步参考图特征与本层当前噪声 token 表征来修正路由。
+2. 零初始化与纯基础参考路径 / Zero initialization and pure-base reference path：`token_proj` 按同一私有 `CORRECTOR_INIT_SEED` 做 Xavier 均匀初始化，输出层 `out` 零初始化，step 0 精确等价于基础 ProMoE-TC；当前 token 经 `detach()` 不向主干前置层回传梯度，训练参考速度辅助前向保持 `reference=None`。
+3. 训练与评估 / Training and evaluation：4 卡自动分配、seed 0、global batch 256、lr 1e-4、workers 16，从零训练至 300K，输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_token_input/。300K 与 500K 均以 250 步采样、CFG 1.0/1.5 各评 50K（`corr_reference_velocity: cfg`）；300K 两档 FID 严格低于 30.86 与 9.73 后续训自身至 500K，resume 时复核门槛。

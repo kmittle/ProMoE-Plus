@@ -1,0 +1,8 @@
+实验 / Experiment: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_log_gap
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_log_gap.yaml
+基线 / Baseline: 基础 ProMoE-TC（cond/uncond 分流、静态原型余弦 token 路由、shared expert 与路由对比学习）；直接父变体 / Parent: B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr 与 B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_log_gap。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 叠加无矫正器参考推断与对数步距时间编码 / Combine pure-base reference velocity with log-gap encoding：在父实验 `reference_velocity_use_corrector: false` 基础上，仅新增 `reference_time_mode: log_gap`。将矫正器的参考时间输入由 `t_embedder(sigma_ref * 1000)` 替换为 66 维连续对数相对步距编码（64 维 `TimestepEmbedder.timestep_embedding(4.0 * u, dim=64, max_period=100)` 正余弦编码拼接 `Δσ` 与 `u / log(1001)`，其中 `u = log1p(1000 * Δσ)`、`Δσ = clamp_min(sigma_ref - sigma, 0)`），使矫正器显式感知跨步大小且不写死固定步距（设计上支持任意采样步数；本实验按统一协议在 250 步下评估）。
+2. 2×2 正交叠加验证 / Orthogonal 2×2 stacking control：与母基线（`B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25`）、单加 `ref_vel_no_corr`、单加 `log_gap` 构成完整 2×2 消融方阵；训练参考速度两遍无梯度辅助前向保持 `reference=None`，输出层 `out` 零初始化保持 step 0 与基础 ProMoE-TC 等价。
+3. 训练与评估 / Training and evaluation：4 卡自动分配、seed 0、global batch 256、lr 1e-4、workers 16，从零训练至 300K，输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr_log_gap/。300K 与 500K 均以 250 步采样、CFG 1.0/1.5 各评 50K（`corr_reference_velocity: cfg`）；300K 两档 FID 严格低于 30.86 与 9.73 后续训自身至 500K，resume 时复核门槛。
