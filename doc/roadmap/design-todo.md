@@ -1,5 +1,18 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## 自条件路由的教师输入、学生参考与回推类别（2026-12-13）
+
+[10 组实验启动表](../../scripts/_run_times/2026_12_13/commands.md) 按优先级排列。各组训练参考速度均关闭 corrector（`reference_velocity_use_corrector: false`），正式学生用修正分数路由，KL 用 `sg(s) + delta`（权重 5e-4，温度 0.07）。教师始终在 t=0 用真实类别和未修正路由。t=1000 只清零学生参考。
+
+| 优先级 | 实验 | 对照设计 |
+|---|---|---|
+| P0 | B #1、#2a、#2b | 条件速度回推，非端点学生全用空类参考。教师依次用真实干净图、共享空类估计、独立条件估计。#2a 的 S2 仅算一批空类速度，#2b 还要计算全批条件速度。 |
+| P1 | L #L1、#L2 | 分别放大 #1 和 #2b。相对各自 L 规模 0.75 对照，仅将空类概率设为 1.0 并关闭参考速度修正。 |
+| P2 | B #4a、#4b | 对照 #1 和 #2b，仅改为 `no_reference_prob: 0.0`，保留 `reference_dropout_mode: null_class`，学生使用条件参考。 |
+| P3 | B #3a、#3b、#3c | 对照 #1、#2a、#2b，仅开启 `previous_state_null_class: true`，用空类速度完成 S1 回推。 |
+
+各组均用 4 卡从零训练，seed 0、global batch 256、lr 1e-4。300K 和 500K 均以 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0/1.5 各评 50K。B 组仅在 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。L 组在 300K 指标有效后直接续训。
+
 ## KL block reduction、参考预测纯基础路由与 corrector 输入消融（2026-12-06）
 
 本批以 `B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25` 为共同父实验，四个新实验均为严格单变量、4 卡从零训练。除列出的单一配置键外，四组彼此不叠加，也不叠加 2026-12-04 的 corrector 机制，不改变 `corr_reference_velocity: cfg` 或采样首步流程。

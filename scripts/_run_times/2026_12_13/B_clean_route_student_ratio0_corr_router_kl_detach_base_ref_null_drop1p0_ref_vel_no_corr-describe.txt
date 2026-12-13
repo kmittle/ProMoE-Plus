@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr.yaml
+基线 / Baseline: 基础 ProMoE-TC B（cond/uncond 分流、原型余弦路由、shared expert 与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. 关闭参考速度修正 / Uncorrected reference velocity。只新增 `reference_velocity_use_corrector: false`。S1 用真实类别速度回推到 `x_prev`，S2 为非端点条件样本计算空类速度（`UNCOND_LABEL=1000`）。两次辅助预测都用基础路由，正式学生仍用 corrector。
+2. 路由对齐 / Routing KL。`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`。`teacher_input: clean`，教师使用真实干净 latent，与 S2 合批，有条件样本时共三次前向。教师在 t=0 用真实类别和未修正路由。t=1000 只清零学生参考。学生按 s+delta 路由，`align_detach_base: true` 仅在 KL 中对 s 停梯度（权重 5e-4，温度 0.07）。
+3. 四卡从零训练 / Training and evaluation。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr/。300K 与 500K 采用 `corr_reference_velocity: cfg`、250 步采样，CFG 1.0/1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。

@@ -61,9 +61,11 @@ not mask the estimated teacher input or change the timestep distribution.
 Previous-step sampling already starts with no reference at t=1000.
 
 ``reference_dropout_mode: null_class`` uses the same draw but gives selected
-student images valid references at the original sigma_ref. The simulated
-previous latent is still conditional; only the velocity estimated there uses
-the null class. An estimated teacher always keeps the conditional estimate.
+student images valid references at the original sigma_ref. By default only
+the endpoint velocity uses the null class. The independent training flag
+``previous_state_null_class`` switches the rollback velocity to the null class.
+The ``estimated`` teacher keeps the conditional endpoint estimate, while
+``estimated_null`` shares the student's null estimate before endpoint masking.
 Because every selected image still receives a valid reference, ``null_class``
 allows ``no_reference_prob`` in ``[0, 1]`` (with ``1.0`` switching every
 non-endpoint conditional image's reference estimate to the null class), while
@@ -398,7 +400,7 @@ def parse_corr_router_config(corr_router_config):
         "previous_state_mode", "reference_mode", "use_reference_embedding", "use_score_input",
         "zero_reference_at_t1000", "reference_dropout_mode",
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
-        "reference_velocity_use_corrector",
+        "reference_velocity_use_corrector", "previous_state_null_class",
         "gate_score_source", "gate_delta_bound", "reference_time_mode",
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
@@ -459,12 +461,18 @@ def parse_corr_router_config(corr_router_config):
     for name, default in (
         ("use_reference_embedding", True), ("use_score_input", True),
         ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
-        ("reference_velocity_use_corrector", True),
+        ("reference_velocity_use_corrector", True), ("previous_state_null_class", False),
     ):
         value = config.get(name, default)
         if not isinstance(value, bool):
             raise ValueError(f"corr_router_config.{name} must be a boolean")
         flags[name] = value
+    if flags["previous_state_null_class"] and (
+        reference_mode != "previous" or previous_state_mode != "model_velocity"
+    ):
+        raise ValueError(
+            "previous_state_null_class requires reference_mode: previous and previous_state_mode: model_velocity"
+        )
     if flags["use_reference_dwconv"] and not flags["use_reference_embedding"]:
         raise ValueError("use_reference_dwconv requires use_reference_embedding: true")
 
@@ -1067,6 +1075,8 @@ class DiT(nn.Module):
             )
         if settings["reference_dropout_mode"] == "null_class" and not class_dropout_prob > 0:
             raise ValueError("reference_dropout_mode: null_class requires the null class embedding (class_dropout_prob > 0)")
+        if settings["previous_state_null_class"] and not class_dropout_prob > 0:
+            raise ValueError("previous_state_null_class requires the null class embedding (class_dropout_prob > 0)")
         self.learn_sigma = learn_sigma
         self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
@@ -1123,6 +1133,7 @@ class DiT(nn.Module):
         self.zero_reference_at_t1000 = settings["zero_reference_at_t1000"]
         self.reference_dropout_mode = settings["reference_dropout_mode"]
         self.previous_state_mode = settings["previous_state_mode"]
+        self.previous_state_null_class = settings["previous_state_null_class"]
         self.reference_mode = settings["reference_mode"]
         self.reference_velocity_use_corrector = settings["reference_velocity_use_corrector"]
         self.gate_score_source = settings["gate_score_source"]
@@ -1449,6 +1460,35 @@ class DiT(nn.Module):
             return self._velocity(self._run(x, timestep, y, labels, self._no_reference(x)), x)
         return self._velocity(self._run(x, timestep, y, labels, None), x)
 
+    def _null_class_inputs(self, count, labels):
+        null_input = torch.full((count,), UNCOND_LABEL, device=labels.device, dtype=labels.dtype)
+        version = _tensor_version(null_input)
+        null_y, null_labels = self.y_embedder(null_input, False)
+        # A hook may have relabelled the batch. Only trust a known, unchanged split.
+        unchanged = null_labels is null_input and version is not None and _tensor_version(null_labels) == version
+        return null_y, null_labels, unchanged
+
+    def _null_reference_velocity(self, x, timestep, y, labels):
+        """Predict an entire auxiliary batch with fresh null-class inputs."""
+        n_est = x.shape[0]
+        null_y, null_labels, unchanged = self._null_class_inputs(n_est, labels)
+        partition = None
+        if unchanged:
+            partition = build_label_partition_from_tensors(
+                null_labels,
+                cond_image_idx=torch.empty(0, device=labels.device, dtype=torch.long),
+                uncond_image_idx=torch.arange(n_est, device=labels.device, dtype=torch.long),
+                all_cond=False, has_cond=False, has_uncond=(n_est > 0),
+                uncond_label=UNCOND_LABEL, expected_batch_size=n_est,
+            )
+        with self._use_label_partition(partition):
+            return self._reference_velocity(x, timestep, null_y, null_labels)
+
+    def _rollback_velocity(self, x, timestep, y, labels):
+        if self.previous_state_null_class:
+            return self._null_reference_velocity(x, timestep, y, labels)
+        return self._reference_velocity(x, timestep, y, labels)
+
     def _uses_multi_nograd_passes(self) -> bool:
         """True when training runs >=2 no-grad auxiliary passes that can reuse packed weights."""
         if self.reference_mode in ("current_history", "current_refined"):
@@ -1628,7 +1668,7 @@ class DiT(nn.Module):
     def _estimate_with_null_references(self, x, timestep, sigma, reference_sigma, y, labels,
                                        dropped, *, z, noise, estimate_all, endpoint_velocity_fn=None,
                                        dropped_idx=None, ref_cond_local_idx=None):
-        """Keep the previous latent conditional; replace labels only in the endpoint estimate."""
+        """Select null-class endpoints independently of the rollback conditioning."""
         n_est = int(x.shape[0])
         labels_ver_before_fwd1 = _tensor_version(labels)
         fwd1_partition = build_all_cond_label_partition(
@@ -1636,7 +1676,7 @@ class DiT(nn.Module):
         )
         with self._use_label_partition(fwd1_partition):
             previous = _previous_reference_latent(
-                self._reference_velocity, x, timestep, sigma, reference_sigma, y, labels,
+                self._rollback_velocity, x, timestep, sigma, reference_sigma, y, labels,
                 previous_state_mode=self.previous_state_mode, z=z, noise=noise,
             )
         labels_mutated_in_fwd1 = (
@@ -1670,14 +1710,7 @@ class DiT(nn.Module):
                     dropped_flags = dropped.reshape(-1).tolist()
                     ref_cond_ids = tuple(idx for idx, flag in enumerate(dropped_flags) if not flag)
                     ref_cond_local_idx = torch.tensor(ref_cond_ids, device=x.device, dtype=torch.long)
-        null_input = torch.full((n_drop,), UNCOND_LABEL, device=labels.device, dtype=labels.dtype)
-        null_input_ver = _tensor_version(null_input)
-        null_y, null_labels = self.y_embedder(null_input, False)
-        null_labels_unchanged = (
-            null_labels is null_input
-            and null_input_ver is not None
-            and _tensor_version(null_labels) == null_input_ver
-        )
+        null_y, null_labels, null_labels_unchanged = self._null_class_inputs(n_drop, labels)
         partition_valid = (not labels_mutated_in_fwd1) and null_labels_unchanged
         shape = (-1,) + (1,) * (x.dim() - 1)
         if not estimate_all:
@@ -1791,12 +1824,18 @@ class DiT(nn.Module):
                 "noise": None if noise is None else _select_batch(noise, index, expected_batch_size=batch),
             }
             is_refinement = self.reference_mode in ("current_history", "current_refined")
-            endpoint_velocity_fn = None
-            if final_reference_run is not None and not is_refinement:
+            # The shared teacher needs every null endpoint, even if t=1000
+            # leaves no student null references. Never append a conditional
+            # batch here. Only the student is masked below, after full_estimate.
+            shared_null = estimate_all and getattr(self, "teacher_input", None) == "estimated_null"
+            endpoint_velocity_fn = self._reference_velocity
+            if shared_null:
+                endpoint_velocity_fn = self._null_reference_velocity
+            elif final_reference_run is not None and not is_refinement:
                 def endpoint_velocity_fn(ref_x, ref_t, ref_y, ref_labels):
                     ref_arg = self._no_reference(ref_x) if self.reference_velocity_use_corrector else None
                     return self._velocity(final_reference_run(ref_x, ref_t, ref_y, ref_labels, ref_arg), ref_x)
-            if plan.dropped_local_ids:
+            if plan.dropped_local_ids and not shared_null:
                 estimate, null_estimate = self._estimate_with_null_references(
                     *inputs, dropped=dropped, estimate_all=estimate_all,
                     endpoint_velocity_fn=endpoint_velocity_fn,
@@ -1810,7 +1849,7 @@ class DiT(nn.Module):
                 )
                 with self._use_label_partition(est_partition):
                     estimate = estimate_clean_latent(
-                        self._reference_velocity, *inputs, reference_mode=seed_mode,
+                        self._rollback_velocity, *inputs, reference_mode=seed_mode,
                         previous_state_mode=self.previous_state_mode,
                         endpoint_velocity_fn=endpoint_velocity_fn, **original,
                     )

@@ -652,7 +652,7 @@ def detect_teacher_kind(model) -> str | None:
     """Identify the clean/estimated teacher mechanism of ``model`` (or ``None``)."""
     raw_model = getattr(model, "module", model)
     teacher_input = getattr(raw_model, "teacher_input", None)
-    if teacher_input in ("clean", "estimated"):
+    if teacher_input in ("clean", "estimated", "estimated_null"):
         return str(teacher_input)
     if getattr(raw_model, "is_dual_route_model", False):
         return "dual"

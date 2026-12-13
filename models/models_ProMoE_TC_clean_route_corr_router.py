@@ -22,8 +22,8 @@ blocks also carry the corr_router corrector (models_ProMoE_TC_corr_router.py):
   is batch-fused into the final auxiliary reference pass (running 3 forward
   passes instead of 4 under ``previous`` + ``model_velocity``, or 2 under
   ``same_noise`` / ``current``; if no image requests a reference, the clean
-  teacher runs standalone). ``teacher_input: estimated`` keeps 4 passes because
-  its teacher consumes the final reference estimate.
+  teacher runs standalone). Both estimated teachers depend on the final
+  reference estimate and thus keep 4 passes with model-velocity rollback.
 
 By default the teacher uses real clean latents at t = 0 (``teacher_sigma_ratio: 0``): how a
 noisy teacher should use the correction is left open (user decision,
@@ -34,7 +34,9 @@ step, or the current-step reference when explicitly configured. With
 estimate, including images whose student reference is dropped. Only the
 student reference is masked; the teacher always receives the unmasked
 estimate at t=0 and routes without correction. This adds reference-generation
-work, but no additional teacher pass.
+work, but no additional teacher pass. With ``teacher_input: estimated_null``
+one null-class estimate per conditional image serves both the student and
+the uncorrected, class-conditioned teacher, even at a masked student endpoint.
 The corrector outputs zero at step 0, so with the default clean teacher and
 default KL gradients the first training step of a fresh model matches
 ``clean_route`` with the same ``clean_route_config``: bit for bit on forward
@@ -193,8 +195,8 @@ class DiT(CorrRouterDiT):
             raise ValueError("clean_route_config.align_detach_base must be a boolean")
         if detach_base and detach_correction:
             raise ValueError("cannot detach both base scores and correction from the KL")
-        if teacher_input not in ("clean", "estimated"):
-            raise ValueError("clean_route_config.teacher_input must be 'clean' or 'estimated'")
+        if not isinstance(teacher_input, str) or teacher_input not in ("clean", "estimated", "estimated_null"):
+            raise ValueError("clean_route_config.teacher_input must be 'clean', 'estimated' or 'estimated_null'")
         settings = parse_clean_route_config(route_config)
         if settings["teacher_sigma_ratio"] != 0.0:
             raise ValueError(
@@ -202,6 +204,13 @@ class DiT(CorrRouterDiT):
                 "should use the routing correction is undecided"
             )
         super().__init__(*args, **kwargs)
+        if teacher_input == "estimated_null" and (
+            self.reference_dropout_mode != "null_class" or self.no_reference_prob != 1.0
+        ):
+            raise ValueError(
+                "teacher_input: estimated_null requires reference_dropout_mode: null_class "
+                "and no_reference_prob: 1.0"
+            )
         self.teacher_input = teacher_input
         self.teacher_sigma_ratio = settings["teacher_sigma_ratio"]
         self.align_start_step = settings["align_start_step"]
@@ -281,9 +290,9 @@ class DiT(CorrRouterDiT):
                 block.last_corr_bins = None
                 block.last_corr_extrema = None
 
-        # Draw the class-label dropout once: every pass sees the same labels.
+        # Teacher and student share the same class-dropout draw.
         y, labels = self.y_embedder(context, True)
-        estimate_all = self.teacher_input == "estimated"
+        estimate_all = self.teacher_input in ("estimated", "estimated_null")
         plan = self._plan_training_reference(
             x, timestep, sigma, labels, corr_router_generator,
             z=clean_route_z, noise=clean_route_noise, estimate_all=estimate_all,
