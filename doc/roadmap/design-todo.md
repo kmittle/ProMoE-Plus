@@ -33,7 +33,7 @@
 
 四组均使用 4 卡、seed 0、CFG 融合参考。各 checkpoint 以 250 步采样，CFG 1.0
 和 1.5 各评 50K。300K 两档 FID 分别严格低于 30.86 和 9.73 才续训同一实验至 500K。
-[启动索引](../../scripts/_run_times/2026_12_06/commands.md)（其中 `delta_tanh1_zm` 与 `delta_tanh2_zm` 在 `2026_12_06` 启动；未启动的 `delta_tanh2_zm_ref_dwconv3` 与 `delta_tanh2_zm_token_input` 已从 `2026_12_06` 移除，改在 [2026_12_11 启动索引](../../scripts/_run_times/2026_12_11/commands.md) 中以 `ref_vel_no_corr` 为底座单变量验证 `ref_dwconv3` 与 `token_input`）
+[启动索引](../../scripts/_run_times/2026_12_06/commands.md)（其中 `delta_tanh1_zm` 与 `delta_tanh2_zm` 在 `2026_12_06` 启动完成；未启动的 `ref_dwconv3`、`token_input` 及 `2026_12_11` 中其余 0p25 外围小修包装器已从启动目录清理，保留于 Git 历史）
 
 ## 采样首步 corrector 与参考侧 null-class 扫描（2026-12-03）
 

@@ -159,35 +159,29 @@ class ConfigAndScaffoldingTests(unittest.TestCase):
             cells = [cell.strip() for cell in row.strip("|").split("|")]
             self.assertEqual(len(cells), 4, row)
             data_rows.append(cells)
-        expected_suffixes = tuple(suf for suf, _, _ in expected_variants)
         prefix = "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p25_ref_vel_no_corr"
-        new_ablation_stems = [f"{prefix}_{suf}" for suf in expected_suffixes]
-        moved_resume_stems = [
+        pruned_ablation_stems = [
+            f"{prefix}_{suf}"
+            for suf in ("decoupled_gate_tanh2", "delta_tanh1", "delta_tanh2", "ref_dwconv3", "token_input")
+        ]
+        for stem in pruned_ablation_stems:
+            self.assertFalse((RUN_DIR / f"{stem}.sh").exists(), f"pruned wrapper should be removed: {stem}")
+            self.assertFalse((RUN_DIR / f"{stem}-describe.txt").exists(), f"pruned desc should be removed: {stem}")
+
+        retained_priority_stems = [
             "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1_resume",
             "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_resume",
-            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p35_resume",
             "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p75_resume",
-        ]
-        expected_priority_stems = [
+            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p35_resume",
             f"{prefix}_log_gap",
-            f"{prefix}_decoupled_gate_tanh2",
-            "B_estimated_route_student_corr_router_kl_detach_base_ref_null_drop0p75_resume",
-            f"{prefix}_token_input",
-            f"{prefix}_ref_dwconv3",
-            f"{prefix}_delta_tanh2",
-            f"{prefix}_delta_tanh1",
-            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p1_resume",
-            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_resume",
-            "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p35_resume",
         ]
-        all_expected_stems = sorted(new_ablation_stems + moved_resume_stems)
-        self.assertEqual(sorted(expected_priority_stems), all_expected_stems)
+        all_expected_stems = sorted(retained_priority_stems)
         self.assertEqual(len(data_rows), len(all_expected_stems))
         launch_cmds = [cells[2] for cells in data_rows]
         self.assertEqual(
             launch_cmds,
-            [f"bash scripts/_run_times/2026_12_11/{stem}.sh" for stem in expected_priority_stems],
-            "commands.md rows must match the prioritized launch order",
+            [f"bash scripts/_run_times/2026_12_11/{stem}.sh" for stem in retained_priority_stems],
+            "commands.md rows must match the retained prioritized launch order",
         )
 
         actual_wrappers = sorted(p.name for p in RUN_DIR.glob("*.sh"))
