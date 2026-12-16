@@ -1,4 +1,4 @@
-# XL-scale self-conditioning with clean teacher and uncorrected training reference velocities.
+# XL-scale self-conditioning with shared null-class estimated teacher and unified null-class rollback/jump velocities.
 # Fresh 8-GPU training: 300K -> CFG 1.0/1.5 eval -> own-checkpoint resume to 500K -> eval.
 # No 300K performance gate: L/XL always continue to 500K after valid 300K metrics.
 # ICLR 2026 Table 3: XL 500K FIDs = 9.44 / 2.59 (CFG 1.0 / 1.5); not 300K thresholds.
@@ -27,7 +27,7 @@ DiT_XL_config:
     align_start_step: 0
     align_warmup_steps: 0
     align_temperature: 0.07
-    teacher_input: clean
+    teacher_input: estimated_null
     align_detach_base: true
     align_detach_correction: false
   corr_router_config:
@@ -43,6 +43,7 @@ DiT_XL_config:
     zero_reference_at_t1000: true
     reference_dropout_mode: null_class
     previous_state_mode: model_velocity
+    previous_state_null_class: true
     reference_velocity_use_corrector: false
     use_reference_embedding: true
     use_score_input: true

@@ -1,24 +1,24 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
-## L 规模续跑与新实验优先级（2026-12-16）
+## L/XL 规模续跑与新实验优先级（2026-12-16）
 
-[12 月 16 日启动表](../../scripts/_run_times/2026_12_16/commands.md) 按以下顺序列出 10 个四卡 L 入口和 1 个八卡 XL 入口。进度取自服务器中断时的记录。
+[12 月 16 日启动表](../../scripts/_run_times/2026_12_16/commands.md) 按以下顺序列出 2 个八卡 XL 入口和 10 个四卡 L 入口（两组 XL 排在全部续跑之前）。进度取自服务器中断时的记录。
 
 | 顺序 | 来源 | 操作 |
 |---|---|---|
-| 1–2 | 12 月 13 日，L dropout 1.0 | 两组均有 300K 检查点。先为 clean 组已采完的双 CFG 图像补评，再为 estimated 组补采和评估（CFG 1.0 已采 39,808/50,000 张）。各组随后续训至 500K 并评估。 |
-| 3–6 | 12 月 16 日，L 统一 2×2 | 从零训练。先跑全 null 的 clean、estimated_null，再跑全 cond 的 clean、estimated。 |
-| 7–8 | 12 月 9 日，L dropout 0.75 | 在原 `_v2` 目录续跑 clean（495,570 步中断）、estimated（465,980 步中断）。 |
-| 9–10 | 12 月 9 日，L dropout 0.25 | 在原 `_v2` 目录续跑 clean（496,770 步中断）、estimated（491,180 步中断）。 |
-| 11 | 12 月 16 日，XL clean | 保留八卡主线，待 8 卡机到位后启动。 |
+| 1–2 | 12 月 16 日，XL 全 null 正反推 | 八卡主线优先，8 卡机到位后优先启动：先 `clean`（真实干净图教师），再 `estimated_null`（教师与学生共用空类估计图）。 |
+| 3–4 | 12 月 13 日，L dropout 1.0 | 两组均有 300K 检查点。先为 clean 组已采完的双 CFG 图像补评，再为 estimated 组补采和评估（CFG 1.0 已采 39,808/50,000 张）。各组随后续训至 500K 并评估。 |
+| 5–8 | 12 月 16 日，L 统一 2×2 | 从零训练。先跑全 null 的 clean、estimated_null，再跑全 cond 的 clean、estimated。 |
+| 9–10 | 12 月 9 日，L dropout 0.75 | 在原 `_v2` 目录续跑 clean（495,570 步中断）、estimated（465,980 步中断）。 |
+| 11–12 | 12 月 9 日，L dropout 0.25 | 在原 `_v2` 目录续跑 clean（496,770 步中断）、estimated（491,180 步中断）。 |
 
-六个续跑入口均在申请 4 卡前检查本组最新非空检查点，设置 `PROMOE_RESUME=1` 和 `PROMOE_PIN_RESUME_CHECKPOINT=0`。实际恢复步数由公共脚本按阶段从已保存的检查点中选择。L 组无 300K FID 停机门槛，仍须确认两档 300K 指标有效。12 月 9 日四组已完成 300K 评估，复核后续训至 500K 并评估 CFG 1.0 和 1.5，各 50K。
+六个续跑入口均在申请 4 卡前检查本组最新非空检查点，设置 `PROMOE_RESUME=1` 和 `PROMOE_PIN_RESUME_CHECKPOINT=0`。实际恢复步数由公共脚本按阶段从已保存的检查点中选择。L/XL 组均无 300K FID 停机门槛，仍须确认两档 300K 指标有效。12 月 9 日四组已完成 300K 评估，复核后续训至 500K 并评估 CFG 1.0 和 1.5，各 50K。
 
 12 月 9 日四组优先使用服务器已有的 `*_v2.yaml`（普通文件且非软链）。否则只在临时目录复制对应的原始 YAML，在文件名末尾的 `.yaml` 前加上 `_v2`，确保训练和采样的 `custom_cfg_name` 始终指向原 `_v2` 目录。续跑沿用原实验参数，仓库不新增 `_v2` 配置。
 
 ## L 规模统一对照 2×2（2026-12-16）
 
-[启动表第 3–6 项](../../scripts/_run_times/2026_12_16/commands.md) 将 12 月 13 日的 B 规模对照扩展到 L。固定教师输入类型时，比较两次参考速度预测都用空类（全 null）或都用真实类别（全 cond）。固定参考类别时，比较真实干净图教师与共享估计教师。
+[启动表第 5–8 项](../../scripts/_run_times/2026_12_16/commands.md) 将 12 月 13 日的 B 规模对照扩展到 L。固定教师输入类型时，比较两次参考速度预测都用空类（全 null）或都用真实类别（全 cond）。固定参考类别时，比较真实干净图教师与教师学生共用估计图。
 
 | 优先级 | S1 回推 / S2 估计 | 真实干净图教师 | 共享估计教师 | previous_state_null_class | no_reference_prob |
 |---|---|---|---|---|---|
@@ -31,13 +31,16 @@
 
 四组各用 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 和 500K 均采样 250 步，CFG 1.0 和 1.5 各评 50K。300K 两档指标有效后从本组检查点续训至 500K，无 FID 停机门槛。
 
-## XL 规模真实干净图教师主线扩展（2026-12-16）
+## XL 规模全空类速度正反推主线扩展（2026-12-16）
 
-[XL 启动表](../../scripts/_run_times/2026_12_16/commands.md) 新增 8 卡 XL 真实干净图教师主线实验 `XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr`，与 `L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr` 算法配置完全同构：
+[XL 启动表第 1–2 项](../../scripts/_run_times/2026_12_16/commands.md) 配置两组 8 卡 XL 主线实验（原未启动的非 `s1_null` XL clean 已统一替换为 `s1_null` 版本）：
+- `XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null`（`teacher_input: clean`，与对应 L `s1_null` 同构）；
+- `XL_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null`（`teacher_input: estimated_null`，教师与学生共用 S2 空类估计图，与对应 L `s1_null` 同构）。
 
+共同配置：
 - `DiT_XL_config`（28 层 / 14 个 MoE 块，hidden_size=1152，16 heads，`moe_intermediate_size = shared_expert_intermediate_size = 2304`）；
-- `teacher_input: clean`、`align_detach_base: true`（KL 权重 5e-4，温度 0.07）、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`、`reference_velocity_use_corrector: false`，保持单头无界门控（`gate_score_source: corrected`）；
-- 8 卡从零训练，`total_train_batch_size: 256`（每卡 32）、`img_num_workers: 8`、`global_seed: 0`、`lr: 1e-4`；300K 与 500K 均采用 `corr_reference_velocity: cfg`、250 步、`sample_batch_size: 128` 采样，CFG 1.0/1.5 各评 50K；无 300K FID 停机门槛，300K 指标有效后直接续训自身至 500K。XL estimated 版本与 XL baseline 待 L 规模 300K 结果及会议权重确认后再定。
+- S1 回推与 S2 跳步统一用空类速度（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`），辅助前向关闭矫正器（`reference_velocity_use_corrector: false`），`align_detach_base: true`（KL 权重 5e-4，温度 0.07），单头无界门控（`gate_score_source: corrected`）；
+- 8 卡从零训练，`total_train_batch_size: 256`（每卡 32）、`img_num_workers: 8`、`global_seed: 0`、`lr: 1e-4`；300K 与 500K 均采用 `corr_reference_velocity: cfg`、250 步、`sample_batch_size: 128` 采样，CFG 1.0/1.5 各评 50K；无 300K FID 停机门槛，300K 指标有效后直接续训自身至 500K。
 
 ## 自条件路由的教师输入、学生参考与回推类别（2026-12-13）
 

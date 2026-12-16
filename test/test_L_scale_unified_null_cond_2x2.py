@@ -96,12 +96,13 @@ class UnifiedReferenceTests(unittest.TestCase):
         rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
         self.assertTrue(all(len(row) == 4 for row in rows))
         order = [
+            "XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null",
+            "XL_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null",
             *(f"{stem}_resume" for stem in DEC13),
             *(stem for stem, _, _ in ARMS),
             *(f"{stem}_resume" for stem in DEC09_V2),
-            "X" + PARENT,
         ]
-        self.assertEqual(len(rows), 11)
+        self.assertEqual(len(rows), 12)
         self.assertEqual({p.stem for p in (ROOT / RUNS).glob("*.sh")}, set(order))
         for row, name in zip(rows, order):
             with self.subTest(launch=name):

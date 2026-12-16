@@ -1,0 +1,8 @@
+实验 / Experiment: XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null
+model_name: ProMoE_TC_XL_clean_route_corr_router  |  config: configs/004_ProMoE_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null.yaml
+基线 / Baseline: 基础 ProMoE-TC XL（28 层 / 14 个 MoE 块，cond/uncond 分流、静态原型余弦路由、shared expert 与路由对比学习）。直接对照 / Parent: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null（同构 XL 扩展）。
+
+核心改动 / Core changes（相对基线，重点优先）:
+1. XL 规模全空类速度正反推 + 真实干净图教师 / XL-scale unified null-class rollback/jump with clean teacher。采用 `DiT_XL_config`（depth=28、hidden_size=1152、16 heads、14 个 MoE 块，路由与共享专家中间层宽度 2304），与 L 规模 `s1_null` 版本算法完全同构：S1 回推与 S2 跳步全部使用空类速度（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`），教师输入为真实干净图（`teacher_input: clean`）。
+2. 关闭辅助前向矫正器与路由对齐 / Uncorrected auxiliary passes and detach-base KL。训练的 S1 和 S2 均设 `reference_velocity_use_corrector: false`。真实干净图教师在 t=0 用真实类别和未修正路由与 S2 合批前向；t=1000 仅清零学生参考。学生按单头无界 `s + delta` 选专家并加权，KL 仅在 `sg(s) + delta` 上对原分数停梯度（权重 5e-4、温度 0.07）。
+3. 八卡从零训练与评估 / 8-GPU fresh training and evaluation。输出写入 outputs/ProMoE_TC_XL_clean_route_corr_router/004_ProMoE_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null/。使用 8 卡 DDP（`total_train_batch_size: 256`、每卡 32、`img_num_workers: 8`、`global_seed: 0`、`lr: 1e-4`）。300K 与 500K 均以 `corr_reference_velocity: cfg`、250 步、`sample_batch_size: 128` 采样，CFG 1.0/1.5 各评 50K；300K 两档指标有效后直接续训自身至 500K，XL 组无 300K FID 停机门槛。

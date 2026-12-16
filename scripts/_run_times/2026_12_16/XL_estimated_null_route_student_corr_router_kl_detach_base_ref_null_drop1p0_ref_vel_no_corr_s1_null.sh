@@ -17,5 +17,5 @@ if [[ -z "${PROMOE_GPU_IDS_OVERRIDE:-}" ]]; then
     promoe_claim_gpus 8
     export PROMOE_GPU_IDS_OVERRIDE="${PROMOE_CLAIMED_GPUS}"
 fi
-echo "[$(date '+%H:%M:%S')] XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr: using GPU(s) ${PROMOE_GPU_IDS_OVERRIDE}"
-exec bash "${REPO_ROOT}/scripts/corr_router/run_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_train_sample_eval.sh"
+echo "[$(date '+%H:%M:%S')] XL_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null: using GPU(s) ${PROMOE_GPU_IDS_OVERRIDE}"
+exec bash "${REPO_ROOT}/scripts/corr_router/run_XL_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_train_sample_eval.sh"
