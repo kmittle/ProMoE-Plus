@@ -34,6 +34,7 @@ Each Python entrypoint in this directory has a matching Markdown guide with the 
 - [`run_phase_metric_checkpoint_probe.py`](run_phase_metric_checkpoint_probe.py): locked fresh-50K gate that separates Phase-Metric expert selection from router weighting and verifies route changes with exact equal-compute counterfactuals. See [`run_phase_metric_checkpoint_probe.md`](run_phase_metric_checkpoint_probe.md).
 - [`run_expert_update_budget_audit.py`](run_expert_update_budget_audit.py): checkpoint-only audit of routed-expert parameter displacement, AdamW update fields, and expert-rank persistence from 50K through 300K. See [`run_expert_update_budget_audit.md`](run_expert_update_budget_audit.md).
 - [`run_dino_utility_neighborhood.py`](run_dino_utility_neighborhood.py): leave-one-image-out test of whether DINO patch neighborhoods predict exact counterfactual expert-utility rankings. See [`run_dino_utility_neighborhood.md`](run_dino_utility_neighborhood.md).
+- [`run_backfill_sample_expert_load.py`](run_backfill_sample_expert_load.py): single-GPU sampling-only backfill of per-step, per-block, per-expert conditional routing loads (`expert_load_stats.npz` / `expert_load_summary.json`) without VAE decoding or PNG writing. See [`run_backfill_sample_expert_load.md`](run_backfill_sample_expert_load.md).
 
 ## Shared Modules
 
