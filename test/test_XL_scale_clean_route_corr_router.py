@@ -109,8 +109,9 @@ class XLScaleCleanRouteConfigAndWrapperTests(unittest.TestCase):
         self.assertEqual(lines[0], "| 实验描述 | git分支 | 启动命令 | 输出位置 |")
         rows = [[c.strip() for c in ln.strip("|").split("|")] for ln in lines[2:]]
 
-        # Both 8-GPU XL arms sit at the top of commands.md ahead of all resumes.
+        # Both 8-GPU XL arms sit immediately ahead of the 2026-12-09 _v2 resumes (rows 7-8, 0-based 6-7).
         for idx, (xl_stem, _, teacher_input, _) in enumerate(XL_ARMS):
+            row_idx = 6 + idx
             with self.subTest(stem=xl_stem):
                 cfg_rel = f"configs/004_ProMoE_{xl_stem}.yaml"
                 proc = subprocess.run(
@@ -149,8 +150,8 @@ class XLScaleCleanRouteConfigAndWrapperTests(unittest.TestCase):
 
                 expected_out = f"outputs/ProMoE_TC_XL_clean_route_corr_router/004_ProMoE_{xl_stem}/"
                 launch_cmd = f"bash scripts/_run_times/2026_12_16/{xl_stem}.sh"
-                self.assertEqual(rows[idx][1:], ["repa", launch_cmd, expected_out])
-                self.assertIn("8 卡", rows[idx][0])
+                self.assertEqual(rows[row_idx][1:], ["repa", launch_cmd, expected_out])
+                self.assertIn("8 卡", rows[row_idx][0])
 
                 desc_txt = desc.read_text()
                 self.assertIn(f"实验 / Experiment: {xl_stem}", desc_txt)

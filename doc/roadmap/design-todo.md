@@ -2,13 +2,13 @@
 
 ## L/XL 规模续跑与新实验优先级（2026-12-16）
 
-[12 月 16 日启动表](../../scripts/_run_times/2026_12_16/commands.md) 按以下顺序列出 2 个八卡 XL 入口和 10 个四卡 L 入口（两组 XL 排在全部续跑之前）。进度取自服务器中断时的记录。
+[12 月 16 日启动表](../../scripts/_run_times/2026_12_16/commands.md) 按以下顺序列出 10 个四卡 L 入口和 2 个八卡 XL 入口（两组 XL 排在 12 月 9 日 `_v2` 续跑之前）。进度取自服务器中断时的记录。
 
 | 顺序 | 来源 | 操作 |
 |---|---|---|
-| 1–2 | 12 月 16 日，XL 全 null 正反推 | 八卡主线优先，8 卡机到位后优先启动：先 `clean`（真实干净图教师），再 `estimated_null`（教师与学生共用空类估计图）。 |
-| 3–4 | 12 月 13 日，L dropout 1.0 | 两组均有 300K 检查点。先为 clean 组已采完的双 CFG 图像补评，再为 estimated 组补采和评估（CFG 1.0 已采 39,808/50,000 张）。各组随后续训至 500K 并评估。 |
-| 5–8 | 12 月 16 日，L 统一 2×2 | 从零训练。先跑全 null 的 clean、estimated_null，再跑全 cond 的 clean、estimated。 |
+| 1–2 | 12 月 13 日，L dropout 1.0 | 两组均有 300K 检查点。先为 clean 组已采完的双 CFG 图像补评，再为 estimated 组补采和评估（CFG 1.0 已采 39,808/50,000 张）。各组随后续训至 500K 并评估。 |
+| 3–6 | 12 月 16 日，L 统一 2×2 | 从零训练。先跑全 null 的 clean、estimated_null，再跑全 cond 的 clean、estimated。 |
+| 7–8 | 12 月 16 日，XL 全 null 正反推 | 八卡主线，排在 12 月 9 日 `_v2` 续跑之前：先 `clean`（真实干净图教师），再 `estimated_null`（教师与学生共用空类估计图）。 |
 | 9–10 | 12 月 9 日，L dropout 0.75 | 在原 `_v2` 目录续跑 clean（495,570 步中断）、estimated（465,980 步中断）。 |
 | 11–12 | 12 月 9 日，L dropout 0.25 | 在原 `_v2` 目录续跑 clean（496,770 步中断）、estimated（491,180 步中断）。 |
 
@@ -18,7 +18,7 @@
 
 ## L 规模统一对照 2×2（2026-12-16）
 
-[启动表第 5–8 项](../../scripts/_run_times/2026_12_16/commands.md) 将 12 月 13 日的 B 规模对照扩展到 L。固定教师输入类型时，比较两次参考速度预测都用空类（全 null）或都用真实类别（全 cond）。固定参考类别时，比较真实干净图教师与教师学生共用估计图。
+[启动表第 3–6 项](../../scripts/_run_times/2026_12_16/commands.md) 将 12 月 13 日的 B 规模对照扩展到 L。固定教师输入类型时，比较两次参考速度预测都用空类（全 null）或都用真实类别（全 cond）。固定参考类别时，比较真实干净图教师与教师学生共用估计图。
 
 | 优先级 | S1 回推 / S2 估计 | 真实干净图教师 | 共享估计教师 | previous_state_null_class | no_reference_prob |
 |---|---|---|---|---|---|
@@ -33,7 +33,7 @@
 
 ## XL 规模全空类速度正反推主线扩展（2026-12-16）
 
-[XL 启动表第 1–2 项](../../scripts/_run_times/2026_12_16/commands.md) 配置两组 8 卡 XL 主线实验（原未启动的非 `s1_null` XL clean 已统一替换为 `s1_null` 版本）：
+[XL 启动表第 7–8 项](../../scripts/_run_times/2026_12_16/commands.md) 配置两组 8 卡 XL 主线实验（原未启动的非 `s1_null` XL clean 已统一替换为 `s1_null` 版本）：
 - `XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null`（`teacher_input: clean`，与对应 L `s1_null` 同构）；
 - `XL_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null`（`teacher_input: estimated_null`，教师与学生共用 S2 空类估计图，与对应 L `s1_null` 同构）。
 
