@@ -1,0 +1,8 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_v2_resume
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与无条件分流、原型余弦路由、共享专家与路由对比学习）。原实验 / Parent: scripts/_run_times/2026_12_09/L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25.sh。
+
+续跑说明 / Resume:
+1. 当前进度 / Progress。300K 双 CFG 已评估，训练在 496,770 步中断。复核 300K 指标后从原目录内最新可用检查点续训，不将中断步数当作指定检查点。
+2. 原实验设置 / Original settings。`teacher_input: clean`，`reference_dropout_mode: null_class`，`no_reference_prob: 0.25`。教师在 t=0 用真实干净图提供路由目标。优先使用服务器的 configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_v2.yaml（普通文件且非软链）。否则在临时目录中把原 YAML 复制成相同的 _v2 文件名，保留历史训练参数。
+3. 续跑与评估 / Same-run resume。先核验原目录的非空检查点，再自动申请 4 卡续跑。固定 PROMOE_RESUME=1 和 PROMOE_PIN_RESUME_CHECKPOINT=0，无 300K FID 停机门槛。300K 两档指标有效后续训至 500K，CFG 1.0 和 1.5 各评 50K。沿用原 _v2 输出目录 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop0p25_v2/，保留历史输出和检查点，不重开新桶。

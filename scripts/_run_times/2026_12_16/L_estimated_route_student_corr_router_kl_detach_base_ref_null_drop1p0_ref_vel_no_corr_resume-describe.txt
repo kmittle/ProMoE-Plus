@@ -1,0 +1,8 @@
+实验 / Experiment: L_estimated_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_resume
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_estimated_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与无条件分流、原型余弦路由、共享专家与路由对比学习）。原实验 / Parent: scripts/_run_times/2026_12_13/L_estimated_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr.sh。
+
+续跑说明 / Resume:
+1. 当前进度 / Progress。已保存 ckpt_step_300000.pth，300K 的 CFG 1.0 已采 39,808/50,000 张。跳过已完成的批次，补完 300K 采样和两档评估，再从本组检查点续训。
+2. 原实验设置 / Original settings。`teacher_input: estimated`，`reference_dropout_mode: null_class`，`no_reference_prob: 1.0`。教师在 t=0 用未遮蔽的条件估计提供路由目标。S1 用真实类别回推，S2 为非端点学生生成空类参考，训练参考速度预测关闭矫正器。
+3. 续跑与评估 / Same-run resume。先核验原目录的非空检查点，再自动申请 4 卡续跑。固定 PROMOE_RESUME=1 和 PROMOE_PIN_RESUME_CHECKPOINT=0，无 300K FID 停机门槛。300K 两档指标有效后续训至 500K，CFG 1.0 和 1.5 各评 50K。沿用原输出目录 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_estimated_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr/，保留历史输出和检查点，不重开新桶。
