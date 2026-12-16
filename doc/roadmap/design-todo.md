@@ -1,5 +1,13 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## XL 规模真实干净图教师主线扩展（2026-12-16）
+
+[XL 启动表](../../scripts/_run_times/2026_12_16/commands.md) 新增 8 卡 XL 真实干净图教师主线实验 `XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr`，与 `L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr` 算法配置完全同构：
+
+- `DiT_XL_config`（28 层 / 14 个 MoE 块，hidden_size=1152，16 heads，`moe_intermediate_size = shared_expert_intermediate_size = 2304`）；
+- `teacher_input: clean`、`align_detach_base: true`（KL 权重 5e-4，温度 0.07）、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`、`reference_velocity_use_corrector: false`，保持单头无界门控（`gate_score_source: corrected`）；
+- 8 卡从零训练，`total_train_batch_size: 256`（每卡 32）、`img_num_workers: 8`、`global_seed: 0`、`lr: 1e-4`；300K 与 500K 均采用 `corr_reference_velocity: cfg`、250 步、`sample_batch_size: 128` 采样，CFG 1.0/1.5 各评 50K；无 300K FID 停机门槛，300K 指标有效后直接续训自身至 500K。XL estimated 版本与 XL baseline 待 L 规模 300K 结果及会议权重确认后再定。
+
 ## 自条件路由的教师输入、学生参考与回推类别（2026-12-13）
 
 [10 组实验启动表](../../scripts/_run_times/2026_12_13/commands.md) 按优先级排列。各组训练参考速度均关闭 corrector（`reference_velocity_use_corrector: false`），正式学生用修正分数路由，KL 用 `sg(s) + delta`（权重 5e-4，温度 0.07）。教师始终在 t=0 用真实类别和未修正路由。t=1000 只清零学生参考。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared template pipeline for L-scale clean_route + corr_router training arms.
+# Shared template pipeline for L/XL-scale clean_route + corr_router training arms.
 # L/XL have no 300K FID performance gate (no same-scale 300K baseline exists):
 # always evaluate 300K (CFG 1.0/1.5, 50K each) and continue to 500K once valid
 # 300K metrics exist. Missing/invalid metrics still fail.
@@ -74,7 +74,7 @@ orig_num_steps = int(cfg.get("num_steps", 0))
 # must not stand in for the scheduled 50K evaluations.
 guide_scales = cfg.get("guide_scale_list") or []
 if cfg.get("corr_reference_velocity") != "cfg" or cfg.get("corr_reference_separate_output", False):
-    raise ValueError("L-scale corr_router training arms require CFG-fused references in the training output bucket")
+    raise ValueError("L/XL-scale corr_router training arms require CFG-fused references in the training output bucket")
 sample_folders = ','.join(
     f"img{cfg['image_size']}_cfg{scale}_seed{cfg['global_seed']}_"
     f"FID{int(num_fid_samples / 1000)}K_bs{cfg['sample_batch_size']}_ema_corr_ref_cfg"
@@ -197,10 +197,10 @@ sample_and_eval_step() {
 # ══════════════════════════════════════════════════════════════════════════════
 if [[ "$RESUME" == "1" ]]; then
     echo "============================================================" | tee -a "$LOG"
-    echo "Resuming sequential pipeline (L-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
+    echo "Resuming sequential pipeline (L/XL-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
 else
     echo "============================================================" | tee "$LOG"
-    echo "Sequential pipeline (L-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
+    echo "Sequential pipeline (L/XL-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
 fi
 echo "Config: ${CONFIG}" | tee -a "$LOG"
 echo "Latents: ${PROMOE_LATENT_PATH}" | tee -a "$LOG"
