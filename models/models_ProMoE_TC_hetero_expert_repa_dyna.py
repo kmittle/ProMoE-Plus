@@ -3,6 +3,7 @@ import torch.nn as nn
 from timm.models.vision_transformer import PatchEmbed
 import torch.nn.functional as F
 from .auxiliary_loss import AddAuxiliaryLoss
+from .models_ProMoE_TC import _record_sample_indices
 from .modules import get_2d_sincos_pos_embed, Attention, modulate, TimestepEmbedder, LabelEmbedder, FinalLayer, MoeMLP, Mlp
 
 
@@ -197,6 +198,8 @@ class SparseMoeBlock(nn.Module):
         flat_input = hidden_states.view(-1, hidden_dim)
         flat_weights = router_weights.view(-1, self.top_k)
         flat_indices = expert_indices.view(-1, self.top_k)
+        if not self.training:
+            _record_sample_indices(self, flat_indices)
         total_tokens = batch_size * seq_len
         
         final_output = torch.zeros(total_tokens, hidden_dim, device=hidden_states.device)

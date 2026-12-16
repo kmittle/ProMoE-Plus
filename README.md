@@ -116,6 +116,24 @@ CUDA_VISIBLE_DEVICES=0 python sample.py \
 - If you only want to calculate FID, you can set `cfg.save_inception_features=True` to save Inception features and reduce `cfg.save_img_num`.
 
 
+### Conditional expert loads
+
+`sample.py` records routed token assignments by default for the ProMoE-TC
+`SparseMoeBlock` family, including the correction-router and clean-route models,
+and for the expert-contrastive and heterogeneous TC dispatchers. Set
+`record_sample_expert_load: false` in YAML or pass `--no-record-sample-expert-load`
+to disable it. Each checkpoint and guidance scale gets two files beside `images/`.
+
+- `expert_load_stats.npz` stores `counts` and `shares` indexed by denoising step,
+  MoE block in model order, and routed expert. Each final conditional prediction
+  contributes all top-k choices. The archive also stores block totals, the
+  schedule, a global batch mask and the metadata used to merge partial results.
+- `expert_load_summary.json` reports per-block load shares and coverage. Counts
+  include full sampling batches, including any padding for distributed sampling.
+  Check `is_complete` before comparing runs. Compatible, disjoint partial runs
+  merge. Overlap or incompatible settings replace the statistics with the new
+  batches alone. Skipping every batch leaves existing files untouched.
+
 ## 📝 Evaluation
 
 We follow the standard evaluation protocol outlined in [openai's guided-diffusion](https://github.com/openai/guided-diffusion/tree/main/evaluations). All relevant code is located in the `evaluation` directory.

@@ -1,5 +1,6 @@
 import os
 import os.path as osp
+from contextlib import nullcontext
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
@@ -20,6 +21,8 @@ from train_with_mae import model_dict as _mae_model_dict
 model_dict = {**_base_model_dict, **_repa_model_dict, **_mos_repa_model_dict, **_mae_model_dict}
 from models.models_ProMoE_TC_corr_router import CURRENT_REFERENCE_MODES
 from models.models_ProMoE_TC_corr_router import sampling_reference as corr_router_sampling_reference
+from models.moe_grouped_gemm import grouped_moe_nograd_weight_cache
+from sample_expert_load import SampleExpertLoad
 import glob
 from torch.nn.parallel import DistributedDataParallel
 from tqdm import tqdm
@@ -263,7 +266,15 @@ def retrieve_timesteps(
     return timesteps, num_inference_steps
 
 
-def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference=False):
+def _make_sample_scheduler(cfg, device):
+    scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=cfg.num_train_timesteps, shift=cfg.shift)
+    sigmas = get_sampling_sigmas(cfg.sample_steps, cfg.sample_shift)
+    retrieve_timesteps(scheduler, device=device, sigmas=sigmas)
+    return scheduler
+
+
+def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference=False,
+                    *, expert_load=None):
     """Euler-sample one batch from ``noise``: per step the cond pass, the uncond pass when
     ``current_guide_scale > 1``, classifier-free guidance and the scheduler step.
 
@@ -294,12 +305,11 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
     current_reference = uses_corr_reference and reference_mode in CURRENT_REFERENCE_MODES
     if current_reference and reference_velocity != 'cfg':
         raise ValueError('current reference sampling requires corr_reference_velocity=cfg')
-    sample_scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=cfg.num_train_timesteps, shift=cfg.shift)
-    sampling_sigmas = get_sampling_sigmas(cfg.sample_steps, cfg.sample_shift)
+    sample_scheduler = _make_sample_scheduler(cfg, gpu)
 
     latents = noise
 
-    timesteps, num_inference_steps = retrieve_timesteps(sample_scheduler, device=gpu, sigmas=sampling_sigmas)
+    timesteps = sample_scheduler.timesteps
     arg_c = {'context': y, 'use_gradient_checkpointing': cfg.use_gradient_checkpointing}
     arg_null = {'context': y_null, 'use_gradient_checkpointing': cfg.use_gradient_checkpointing}
     corr_reference = {}  # none at the first step
@@ -332,7 +342,8 @@ def denoise_latents(model_val, noise, y, y_null, cfg, current_guide_scale, gpu, 
         corr_kwargs = (
             {"corr_skip_no_ref_corrector": True} if skip_first_step and not corr_reference else corr_reference
         )
-        noise_pred_cond = model_val(latent_model_input, timestep, **arg_c, **corr_kwargs)
+        with expert_load.conditional_step(i_t) if expert_load is not None else nullcontext():
+            noise_pred_cond = model_val(latent_model_input, timestep, **arg_c, **corr_kwargs)
         if isinstance(noise_pred_cond, tuple):
             noise_pred_cond = noise_pred_cond[0]
         if current_guide_scale > 1.0:
@@ -506,6 +517,7 @@ def worker(gpu, cfg):
             
             logging.info('Start the sample loop')
             model_val = model.eval()
+            expert_load = SampleExpertLoad.create(model.module, cfg, iterations * cfg.world_size)
             # corr_router models route with a reference: the previous step's
             # clean-latent estimate (conditional or CFG-fused) and its noise level.
             uses_corr_reference = getattr(model.module, 'is_corr_router_model', False)
@@ -551,10 +563,14 @@ def worker(gpu, cfg):
                             logging.info(f"Skipping batch with global_index {global_index} because all image files exist.")
                         continue
                 
-                with amp.autocast(dtype=cfg.val_param_dtype):
+                # Reuse packed weights across the denoising passes of this batch.
+                with amp.autocast(dtype=cfg.val_param_dtype), grouped_moe_nograd_weight_cache():
                     x0 = denoise_latents(
-                        model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference
+                        model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference,
+                        expert_load=expert_load,
                     )
+                if expert_load is not None:
+                    expert_load.mark_batch(global_index)
                 
                 samples = vae.decode(x0.squeeze(2) / 0.18215).sample
                 samples = torch.clamp(127.5 * samples + 128.0, 0, 255)
@@ -583,6 +599,12 @@ def worker(gpu, cfg):
 
             save_executor.shutdown(wait=True)
             dist.barrier()
+
+            if expert_load is not None:
+                # Rank zero may have skipped every batch. Rebuild the same schedule
+                # on CPU independently of which ranks executed denoise_latents.
+                expert_load.finish(cfg, ckpt_step, current_guide_scale, _make_sample_scheduler(cfg, "cpu"))
+                del expert_load
 
             if cfg.rank == 0:
                 if cfg.save_inception_features:
@@ -638,6 +660,8 @@ if __name__ == '__main__':
                         help='Local path to a pretrained VAE directory (skip auto-download)')
     parser.add_argument('--corr-reference-velocity', choices=('conditional', 'cfg'), default=None,
                         help='Velocity for the next-step routing reference: conditional (default) or CFG-fused')
+    parser.add_argument('--record-sample-expert-load', action=argparse.BooleanOptionalAction, default=None,
+                        help='Record per-step conditional routing counts beside the images folder')
     args = parser.parse_args()
 
     with open(args.config, 'r') as file:
@@ -660,6 +684,9 @@ if __name__ == '__main__':
 
     if args.vae_path is not None:
         custom_cfg['vae_path'] = args.vae_path
+
+    if args.record_sample_expert_load is not None:
+        custom_cfg['record_sample_expert_load'] = args.record_sample_expert_load
 
     if args.corr_reference_velocity is not None:
         # Separate-output folder names do not encode the mode, so a contradicting

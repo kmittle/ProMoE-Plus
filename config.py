@@ -226,5 +226,6 @@ cfg.log_interval = 10
 
 ### sample
 cfg.val_param_dtype = torch.float32
+cfg.record_sample_expert_load = True
 cfg.global_seed = 0
 # -----------------------------------------------------------------------------

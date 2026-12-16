@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 import threading
@@ -22,6 +23,15 @@ from .phase_metric import PhaseConditionedRoutingMetric
 
 _THREAD_MOE_STATE = threading.local()
 _THREAD_DIT_PARTITION = threading.local()
+# Per-forward block slots, installed only around the sampler's final conditional prediction.
+_SAMPLE_LOAD_SLOTS = ContextVar("sample_load_slots", default=None)
+
+
+def _record_sample_indices(block, flat_indices):
+    """Fallback for eval dispatchers without grouped GEMM offsets."""
+    slots = _SAMPLE_LOAD_SLOTS.get()
+    if slots is not None and block in slots:
+        slots[block].add_indices(flat_indices.reshape(-1))
 
 
 @dataclass
@@ -731,6 +741,10 @@ class SparseMoeBlock(nn.Module):
         use_grouped, grouped_cap = can_use_grouped_gemm(self.experts, hidden_states)
         if use_grouped and grouped_cap is not None:
             opts = {}
+            slots = None if self.training else _SAMPLE_LOAD_SLOTS.get()
+            slot = slots.get(self) if slots is not None else None
+            if slot is not None:
+                layout = []
             if layout is not None:
                 opts["routing_layout"] = layout
             if request is not None:
@@ -763,7 +777,12 @@ class SparseMoeBlock(nn.Module):
                 compute_dtype=torch.bfloat16,
                 **opts,
             )
+            if slot is not None:
+                _, raw_offs = layout[0]
+                slot.offsets.add_(raw_offs[:self.num_routed_experts])
         else:
+            if not self.training:
+                _record_sample_indices(self, flat_indices)
             final_output = torch.zeros(total_tokens, hidden_dim, device=hidden_states.device)
             for expert_id in range(self.num_experts):
                 expert_mask = (flat_indices == expert_id).any(dim=1)
