@@ -175,9 +175,10 @@ python run_eval.py /path/to/generated/images --count 50000 --no-eval
 ```
 
 `run_eval.py` requires contiguous `img<index>_class<label>.png` names starting
-at zero, packs exactly `--count` images even when distributed sampling rounds
+at zero, streams exactly `--count` images even when distributed sampling rounds
 the directory up to a larger batch multiple, and propagates evaluator failures
-as nonzero exits. Its paths are script-relative, so invoking it from the
+as nonzero exits. Use `--save-npz` to retain the packed batch. Reference features,
+statistics and radii are cached by default. Its paths are script-relative, so invoking it from the
 repository root also works. The pinned historical TensorFlow build preserves
 the prior metric stack and automatically falls back to CPU on newer
 incompatible GPU architectures in `--eval-device auto`.

@@ -829,7 +829,7 @@ Analysis notes:
 
 Evaluation notes:
 
-- `evaluation/run_eval.py` calls `ensure_ref_batches()` before evaluation, but skips reference downloads with `--no-eval`.
-- It accepts sampling's rounded-up output count, requires contiguous unique names `img<index>_class<label>.png` from index zero, and packs exactly the requested `--count`; a missing image, malformed index, or invalid ImageNet label is a hard error.
-- It writes `<image_folder>.npz`, and when evaluation runs it also writes `<image_folder>_eval_openai.txt`.
+- `evaluation/run_eval.py` calls `ensure_ref_batches()` for a missing default reference and skips reference downloads with `--no-eval`.
+- It accepts sampling's rounded-up output count, requires contiguous unique names `img<index>_class<label>.png` from index zero, and streams exactly the requested `--count`. A missing image, malformed index, or invalid ImageNet label is a hard error.
+- Evaluation writes `<image_folder>_eval_openai.txt`. Only `--save-npz` and `--no-eval` create `<image_folder>.npz`. The evaluator caches reference statistics, features and radii by default.
 - Evaluator subprocess failures are logged and propagated as nonzero exits. `run_eval.py` resolves `evaluator.py` relative to its own file, so it may be launched from the repository root or `evaluation/`.

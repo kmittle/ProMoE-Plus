@@ -1,5 +1,7 @@
 import os
+from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -7,7 +9,7 @@ from unittest import mock
 import numpy as np
 from PIL import Image
 
-from evaluation import run_eval
+from evaluation import png_batches, run_eval
 
 
 class RunEvaluatorTest(unittest.TestCase):
@@ -65,6 +67,76 @@ class RunEvaluatorTest(unittest.TestCase):
                     ("img000001_class1.png", 1),
                 ],
             )
+
+    def test_duplicate_at_last_index_gap_and_bad_class_are_rejected(self):
+        for other, error in (("img01_class5.png", "unique"), ("img2_class5.png", "contiguous"),
+                             ("img1_class1000.png", "out of range")):
+            with self.subTest(name=other), tempfile.TemporaryDirectory() as tmp:
+                files = ["img0_class0.png", other]
+                if error == "unique":
+                    files.append("img1_class7.png")
+                for name in files:
+                    (Path(tmp) / name).touch()
+                with self.assertRaisesRegex(ValueError, error):
+                    run_eval._validated_png_files(tmp, 2)
+
+    def test_bounded_batches_numeric_order_size_and_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in reversed(range(13)):
+                Image.new("L", (3, 2), i).save(Path(tmp) / f"img{i}_class{i}.png")
+            files = run_eval._validated_png_files(tmp, 11)
+            submit = png_batches.ThreadPoolExecutor.submit
+            with (
+                mock.patch.object(png_batches.ThreadPoolExecutor, "submit", autospec=True, side_effect=submit) as spy,
+                mock.patch.object(Image.Image, "resize", side_effect=AssertionError("unnecessary resize")),
+            ):
+                reader = png_batches.png_batches(tmp, files, (3, 2), batch_size=3)
+                first = next(reader)
+                self.assertLessEqual(spy.call_count, 6)
+                batches = [first, *reader]
+            self.assertEqual([len(b) for b in batches], [3, 3, 3, 2])
+            actual = np.concatenate(batches)
+            self.assertEqual(actual.shape, (11, 2, 3, 3))
+            self.assertEqual(actual.dtype, np.uint8)
+            np.testing.assert_array_equal(actual[:, 0, 0, 0], np.arange(11))
+
+    def test_default_directory_command_and_log_with_dots_and_trailing_slash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "images.v1"
+            source.mkdir()
+            ref = Path(tmp) / "ref.npz"
+            ref.touch()
+            argv = ["run_eval.py", str(source) + "/", "--ref-npz", str(ref), "--count", "11",
+                    "--size", "3", "2", "--eval-device", "cpu", "--no-ref-cache"]
+            result = subprocess.CompletedProcess([], 0, "FID: 3.5\nInception Score: 32.0\n", "")
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                run_eval.subprocess, "run", return_value=result
+            ) as run:
+                run_eval.main()
+            self.assertEqual(run.call_args.args[0][2:], [
+                str(ref), str(source), "--count", "11", "--size", "3", "2",
+                "--device", "cpu", "--no-ref-cache",
+            ])
+            self.assertFalse(Path(str(source) + ".npz").exists())
+            log = Path(str(source) + "_eval_openai.txt").read_text()
+            self.assertIn("The command finished successfully.", log)
+            self.assertIn(result.stdout, log)
+
+    def test_save_npz_and_no_eval_pack_with_original_layout(self):
+        for flag in ("--save-npz", "--no-eval"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "images"
+                source.mkdir()
+                Image.new("RGB", (4, 3)).save(source / "img0_class0.png")
+                argv = ["run_eval.py", str(source) + "/", "--count", "1", flag, "--ref-npz", "custom.npz"]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(run_eval, "run_evaluator") as run:
+                    run_eval.main()
+                output = Path(tmp) / "images.npz"
+                self.assertTrue(output.is_file())
+                if flag == "--save-npz":
+                    self.assertEqual(run.call_args.args[:2], ("custom.npz", str(output)))
+                else:
+                    run.assert_not_called()
 
     def test_valid_images_produce_exact_npz(self):
         with tempfile.TemporaryDirectory() as temp_dir:

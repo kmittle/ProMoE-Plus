@@ -5,10 +5,11 @@ import random
 import warnings
 import zipfile
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from multiprocessing import cpu_count
 from multiprocessing.pool import ThreadPool
+from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
 import numpy as np
@@ -16,6 +17,13 @@ import requests
 import tensorflow.compat.v1 as tf
 from scipy import linalg
 from tqdm.auto import tqdm
+
+if __package__:
+    from .png_batches import png_batches, validated_png_files
+    from .reference_cache import add_cache_arguments, cache_metadata, load_or_compute
+else:
+    from png_batches import png_batches, validated_png_files
+    from reference_cache import add_cache_arguments, cache_metadata, load_or_compute
 
 INCEPTION_V3_URL = "https://openaipublic.blob.core.windows.net/diffusion/jul-2021/ref_batches/classify_image_graph_def.pb"
 INCEPTION_V3_PATH = os.path.join(
@@ -25,6 +33,7 @@ INCEPTION_V3_PATH = os.path.join(
 
 FID_POOL_NAME = "pool_3:0"
 FID_SPATIAL_NAME = "mixed_6/conv:0"
+DEFAULT_NHOOD_SIZES = (3,)
 
 
 def _parse_compute_capability(value):
@@ -100,7 +109,10 @@ def _create_session_config(requested_device):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("ref_batch", help="path to reference batch npz file")
-    parser.add_argument("sample_batch", help="path to sample batch npz file")
+    parser.add_argument("sample_batch", nargs="?", help="sample batch NPZ file or PNG directory")
+    parser.add_argument("--count", type=int, default=50000, help="number of PNGs to evaluate")
+    parser.add_argument("--size", type=int, nargs=2, default=(256, 256), metavar=("WIDTH", "HEIGHT"))
+    add_cache_arguments(parser)
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "gpu"),
@@ -108,23 +120,90 @@ def main():
         help="activation device; auto avoids unsupported GPU architectures",
     )
     args = parser.parse_args()
+    if args.prepare_ref_cache and args.no_ref_cache:
+        parser.error("--prepare-ref-cache cannot be used with --no-ref-cache")
+    if not args.prepare_ref_cache and not args.sample_batch:
+        parser.error("sample_batch is required unless preparing the reference cache")
+
+    files = None
+    if not args.prepare_ref_cache and os.path.isdir(args.sample_batch):
+        if min(args.size) <= 0:
+            parser.error("Image size must contain two positive integers")
+        files = validated_png_files(args.sample_batch, args.count)
 
     config, selected_device, reason = _create_session_config(args.device)
-    print(f"TensorFlow activation device: {selected_device.upper()} ({reason})")
-    evaluator = Evaluator(tf.Session(config=config))
+    ref = Path(args.ref_batch)
+    cache = (
+        Path(args.ref_cache)
+        if args.ref_cache
+        else ref.with_name(f"{ref.stem}_eval_cache_{selected_device}.npz")
+    )
+    if not args.no_ref_cache:
+        inputs = [ref] + ([Path(args.sample_batch)] if args.sample_batch else [])
+        if any(cache.resolve() == source.resolve() for source in inputs):
+            parser.error("Reference cache must be separate from the input batches")
 
-    print("warming up TensorFlow...")
-    # This will cause TF to print a bunch of verbose stuff now rather
-    # than after the next print(), to help prevent confusion.
-    evaluator.warmup()
+    # Preparation on a cache hit or busy lock needs no graph, warmup or session.
+    with ExitStack() as sessions:
+        evaluator = None
 
+        def get_evaluator():
+            nonlocal evaluator
+            if evaluator is None:
+                print(f"TensorFlow activation device: {selected_device.upper()} ({reason})")
+                evaluator = Evaluator(sessions.enter_context(tf.Session(config=config)))
+                print("warming up TensorFlow...")
+                evaluator.warmup()
+            return evaluator
+
+        def compute_reference():
+            return _compute_reference(get_evaluator(), args.ref_batch)
+
+        if args.no_ref_cache:
+            reference = compute_reference()
+        else:
+            # Read only the NPY header to check the reference sample count.
+            with open_npz_array(args.ref_batch, "arr_0") as reader:
+                meta = cache_metadata(
+                    ref,
+                    reader.remaining(),
+                    DEFAULT_NHOOD_SIZES,
+                    cache_path=cache,
+                    device=selected_device,
+                    tf_version=tf.__version__,
+                )
+            reference = load_or_compute(cache, meta, compute_reference, prepare_only=args.prepare_ref_cache)
+        if args.prepare_ref_cache:
+            return
+        _evaluate_samples(get_evaluator(), reference, args, files)
+
+
+def _compute_reference(evaluator, ref_batch):
     print("computing reference batch activations...")
-    ref_acts = evaluator.read_activations(args.ref_batch)
+    ref_acts = evaluator.read_activations(ref_batch)
     print("computing/reading reference batch statistics...")
-    ref_stats, ref_stats_spatial = evaluator.read_statistics(args.ref_batch, ref_acts)
+    stats, spatial = evaluator.read_statistics(ref_batch, ref_acts)
+    pool = ref_acts[0]
+    del ref_acts
+    return dict(
+        pool_acts=pool, ref_radii=evaluator.manifold_estimator.manifold_radii(pool),
+        mu=stats.mu, sigma=stats.sigma, mu_s=spatial.mu, sigma_s=spatial.sigma,
+    )
 
+
+def _evaluate_samples(evaluator, reference, args, files):
+    ref_stats = FIDStatistics(reference["mu"], reference["sigma"])
+    ref_stats_spatial = FIDStatistics(reference["mu_s"], reference["sigma_s"])
     print("computing sample batch activations...")
-    sample_acts = evaluator.read_activations(args.sample_batch)
+    if files is None:
+        sample_acts = evaluator.read_activations(args.sample_batch)
+    else:
+        size = evaluator.batch_size
+        batches = BatchIterator(
+            lambda: png_batches(args.sample_batch, files, args.size, size),
+            (len(files) + size - 1) // size,
+        )
+        sample_acts = evaluator.compute_activations(batches)
     print("computing/reading sample batch statistics...")
     sample_stats, sample_stats_spatial = evaluator.read_statistics(args.sample_batch, sample_acts)
 
@@ -132,7 +211,9 @@ def main():
     print("FID:", sample_stats.frechet_distance(ref_stats))
     print("Inception Score:", evaluator.compute_inception_score(sample_acts[0]))
     print("sFID:", sample_stats_spatial.frechet_distance(ref_stats_spatial))
-    prec, recall = evaluator.compute_prec_recall(ref_acts[0], sample_acts[0])
+    prec, recall = evaluator.compute_prec_recall(
+        reference["pool_acts"], sample_acts[0], ref_radii=reference["ref_radii"]
+    )
     print("Precision:", prec)
     print("Recall:", recall)
 
@@ -245,11 +326,12 @@ class Evaluator:
     def read_statistics(
         self, npz_path: str, activations: Tuple[np.ndarray, np.ndarray]
     ) -> Tuple[FIDStatistics, FIDStatistics]:
-        obj = np.load(npz_path)
-        if "mu" in list(obj.keys()):
-            return FIDStatistics(obj["mu"], obj["sigma"]), FIDStatistics(
-                obj["mu_s"], obj["sigma_s"]
-            )
+        if not os.path.isdir(npz_path):
+            with np.load(npz_path) as obj:
+                if "mu" in obj.files:
+                    return FIDStatistics(obj["mu"], obj["sigma"]), FIDStatistics(
+                        obj["mu_s"], obj["sigma_s"]
+                    )
         return tuple(self.compute_statistics(x) for x in activations)
 
     def compute_statistics(self, activations: np.ndarray) -> FIDStatistics:
@@ -273,9 +355,10 @@ class Evaluator:
         return float(np.mean(scores))
 
     def compute_prec_recall(
-        self, activations_ref: np.ndarray, activations_sample: np.ndarray
+        self, activations_ref: np.ndarray, activations_sample: np.ndarray,
+        ref_radii: Optional[np.ndarray] = None,
     ) -> Tuple[float, float]:
-        radii_1 = self.manifold_estimator.manifold_radii(activations_ref)
+        radii_1 = ref_radii if ref_radii is not None else self.manifold_estimator.manifold_radii(activations_ref)
         radii_2 = self.manifold_estimator.manifold_radii(activations_sample)
         pr = self.manifold_estimator.evaluate_pr(
             activations_ref, radii_1, activations_sample, radii_2
@@ -295,7 +378,7 @@ class ManifoldEstimator:
         session,
         row_batch_size=10000,
         col_batch_size=10000,
-        nhood_sizes=(3,),
+        nhood_sizes=DEFAULT_NHOOD_SIZES,
         clamp_to_percentile=None,
         eps=1e-5,
     ):

@@ -1,26 +1,23 @@
 import argparse
 import os
-import re
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from PIL import Image
 from tqdm import tqdm
 
-try:
+if __package__:
     from .download_ref_batches import ensure_ref_batches
-except ImportError:
+    from .png_batches import png_batches, validated_png_files as _validated_png_files
+    from .reference_cache import add_cache_arguments
+else:
     from download_ref_batches import ensure_ref_batches
+    from png_batches import png_batches, validated_png_files as _validated_png_files
+    from reference_cache import add_cache_arguments
 
 
 EVALUATION_DIR = os.path.dirname(os.path.abspath(__file__))
-IMAGENET_NUM_CLASSES = 1000
-# Each PNG is opened, read and closed on its own.  On network storage that round trip, not
-# decoding, dominates (CubeFS, 2026-10-14: 65 ms to read vs 3 ms to decode a 256px PNG, so
-# 50K images took an hour in one thread); this many concurrent reads hide the latency.
-PNG_READ_THREADS = 32
+DEFAULT_REF = os.path.join(EVALUATION_DIR, "VIRTUAL_imagenet256_labeled.npz")
 
 
 def _format_evaluator_log(command, return_code, stdout, stderr):
@@ -41,27 +38,37 @@ def _write_evaluator_log(log_file_path, output_log):
     print(f"The evaluation log has been saved to: {log_file_path}")
 
 
-def run_evaluator(ref_npz_path, generated_npz_path, device="auto"):
+def run_evaluator(ref_npz_path, generated_npz_path, device="auto", *, count=50000,
+                  img_size=(256, 256), ref_cache=None, no_ref_cache=False):
     evaluator_script = os.path.join(EVALUATION_DIR, "evaluator.py")
     if not os.path.isfile(evaluator_script):
         raise FileNotFoundError(f"Evaluation script not found: {evaluator_script}")
     if not os.path.isfile(ref_npz_path):
         raise FileNotFoundError(f"Reference NPZ not found: {ref_npz_path}")
-    if not os.path.isfile(generated_npz_path):
-        raise FileNotFoundError(f"Generated NPZ not found: {generated_npz_path}")
-
     print("\n--- Start running the evaluation script ---")
-    command = [
-        sys.executable,
-        evaluator_script,
-        ref_npz_path,
-        generated_npz_path,
-        "--device",
-        device,
-    ]
+    command = [sys.executable, evaluator_script, os.fspath(ref_npz_path)]
+    if generated_npz_path is None:
+        command.append("--prepare-ref-cache")
+    else:
+        source = os.path.normpath(generated_npz_path)
+        command.append(source)
+        if os.path.isdir(source):
+            command.extend(["--count", str(count), "--size", *map(str, img_size)])
+            log_file_path = source + "_eval_openai.txt"
+        elif os.path.isfile(source):
+            log_file_path = os.path.splitext(source)[0] + "_eval_openai.txt"
+        else:
+            raise FileNotFoundError(f"Generated batch not found: {source}")
+    command.extend(["--device", device])
+    if ref_cache is not None:
+        command.extend(["--ref-cache", os.fspath(ref_cache)])
+    if no_ref_cache:
+        command.append("--no-ref-cache")
     print(f"Executing command: {' '.join(command)}")
 
-    log_file_path = os.path.splitext(generated_npz_path)[0] + "_eval_openai.txt"
+    if generated_npz_path is None:
+        subprocess.run(command, check=True)
+        return
     try:
         result = subprocess.run(
             command,
@@ -89,46 +96,6 @@ def run_evaluator(ref_npz_path, generated_npz_path, device="auto"):
     )
     _write_evaluator_log(log_file_path, output_log)
     print("\nThe evaluation completed successfully.")
-
-
-def _validated_png_files(image_folder, expected_count):
-    if expected_count <= 0:
-        raise ValueError("Expected image count must be positive")
-    if not os.path.isdir(image_folder):
-        raise FileNotFoundError(f"Image folder does not exist: {image_folder}")
-
-    all_files = sorted(
-        file_name
-        for file_name in os.listdir(image_folder)
-        if file_name.lower().endswith(".png")
-    )
-    if len(all_files) < expected_count:
-        raise ValueError(
-            f"Expected at least {expected_count} PNG files in {image_folder}, "
-            f"found {len(all_files)}"
-        )
-
-    label_pattern = re.compile(r"^img(\d+)_class(\d+)\.png$")
-    labeled_files = []
-    for file_name in all_files:
-        match = label_pattern.search(file_name)
-        if match is None:
-            raise ValueError(f"PNG filename has an invalid sample index or label: {file_name}")
-        sample_index = int(match.group(1))
-        label = int(match.group(2))
-        if not 0 <= label < IMAGENET_NUM_CLASSES:
-            raise ValueError(f"ImageNet class label is out of range: {file_name}")
-        labeled_files.append((sample_index, file_name, label))
-
-    labeled_files.sort(key=lambda item: item[0])
-    selected_files = labeled_files[:expected_count]
-    selected_indices = [sample_index for sample_index, _, _ in selected_files]
-    if selected_indices != list(range(expected_count)):
-        raise ValueError(
-            "PNG sample indices must be unique and contiguous from zero through "
-            f"{expected_count - 1}"
-        )
-    return [(file_name, label) for _, file_name, label in selected_files]
 
 
 def create_npz_from_images(
@@ -159,20 +126,13 @@ def create_npz_from_images(
         (expected_count, img_size[1], img_size[0], 3),
         dtype=np.uint8,
     )
-    labels_array = np.zeros((expected_count,), dtype=np.int64)
-
-    def load_image(file_name):
-        with Image.open(os.path.join(image_folder, file_name)) as image:
-            return np.asarray(image.convert("RGB").resize(img_size, Image.LANCZOS))
-
-    # map() yields results in input order, so the arrays match a sequential read.
-    with ThreadPoolExecutor(max_workers=PNG_READ_THREADS) as pool:
-        images = pool.map(load_image, [file_name for file_name, _ in labeled_files])
-        for index, (image, (_, label)) in enumerate(
-            tqdm(zip(images, labeled_files), total=expected_count, desc="Processing images")
-        ):
-            images_array[index] = image
-            labels_array[index] = label
+    labels_array = np.array([label for _, label in labeled_files], dtype=np.int64)
+    offset = 0
+    with tqdm(total=expected_count, desc="Processing images") as progress:
+        for batch in png_batches(image_folder, labeled_files, img_size, batch_size=64):
+            images_array[offset:offset + len(batch)] = batch
+            offset += len(batch)
+            progress.update(len(batch))
 
     print(f"\nSaving {expected_count} images to: {output_path}")
     np.savez_compressed(output_path, arr_0=images_array, arr_1=labels_array)
@@ -186,11 +146,11 @@ def create_npz_from_images(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Create an NPZ dataset from an image folder and optionally run evaluation.",
+        description="Evaluate a PNG directory directly or save it as an NPZ batch.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
-    parser.add_argument("image_folder", type=str, help="Path to the folder containing source images.")
+    parser.add_argument("image_folder", nargs="?", help="Folder containing source images")
     parser.add_argument(
         "-c",
         "--count",
@@ -202,10 +162,12 @@ def main():
     parser.add_argument(
         "--ref-npz",
         type=str,
-        default=os.path.join(EVALUATION_DIR, "VIRTUAL_imagenet256_labeled.npz"),
+        default=DEFAULT_REF,
         help="Path to the reference NPZ file for evaluation.",
     )
-    parser.add_argument("--no-eval", action="store_true", help="If specified, skip the subsequent evaluation script.")
+    parser.add_argument("--save-npz", action="store_true", help="Pack images into an NPZ before evaluation")
+    parser.add_argument("--no-eval", action="store_true", help="Only pack images (implies --save-npz)")
+    add_cache_arguments(parser)
     parser.add_argument(
         "--eval-device",
         choices=("auto", "cpu", "gpu"),
@@ -215,19 +177,27 @@ def main():
 
     args = parser.parse_args()
 
-    if not args.no_eval:
+    if args.prepare_ref_cache:
+        if args.no_eval or args.save_npz or args.no_ref_cache:
+            parser.error("--prepare-ref-cache requires caching and cannot pack images")
+        source = None
+    elif args.image_folder is None:
+        parser.error("image_folder is required unless preparing the reference cache")
+    else:
+        source = os.path.normpath(args.image_folder)
+        if not os.path.isdir(source):
+            raise FileNotFoundError(f"Image folder does not exist: {source}")
+
+    if not args.no_eval and args.ref_npz == DEFAULT_REF and not os.path.isfile(DEFAULT_REF):
         ensure_ref_batches()
 
-    args.output = args.image_folder + ".npz"
-    create_npz_from_images(
-        image_folder=args.image_folder,
-        output_path=args.output,
-        expected_count=args.count,
-        img_size=tuple(args.size),
-        run_eval=not args.no_eval,
-        ref_npz_path=args.ref_npz,
-        eval_device=args.eval_device,
-    )
+    if args.save_npz or args.no_eval:
+        output = source + ".npz"
+        create_npz_from_images(source, output, args.count, tuple(args.size), False, args.ref_npz)
+        source = output
+    if not args.no_eval:
+        run_evaluator(args.ref_npz, source, device=args.eval_device, count=args.count,
+                      img_size=args.size, ref_cache=args.ref_cache, no_ref_cache=args.no_ref_cache)
 
 if __name__ == '__main__':
     main()

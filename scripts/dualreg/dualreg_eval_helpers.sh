@@ -59,7 +59,7 @@ dualreg_eval_images() {
         npz_file="${image_parent}/images.npz"
         echo "[$(date '+%H:%M:%S')] Evaluating: ${image_dir}" | tee -a "$log"
         if ! (cd evaluation && CUDA_VISIBLE_DEVICES="${eval_gpu}" \
-            "$python_eval" run_eval.py "$image_dir" --count "${num_fid_samples}") \
+            "$python_eval" run_eval.py "$image_dir" --count "${num_fid_samples}" --save-npz) \
             >> "$log" 2>&1; then
             echo "ERROR: evaluator failed for ${image_dir}" | tee -a "$log" >&2
             return 1

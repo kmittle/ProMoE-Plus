@@ -147,7 +147,7 @@ outputs/<model_name>/<config_stem>/
 └── sample/step<step>/
     └── img256_cfg{1.0,1.5}_seed0_FID50K_bs128_ema[_corr_ref_cfg]/
         ├── images/                      # 50,000 张 img*_class<id>.png
-        ├── images.npz                   # 打包后的评估文件
+        ├── images.npz                   # 可选，仅 --save-npz 或 --no-eval 时打包
         └── images_eval_openai.txt       # 最终 FID / IS / sFID / Precision / Recall
 ```
 
@@ -213,7 +213,20 @@ python sample.py --config <yaml> \
 
 # 评估（在 fid_eval 环境中运行）
 python evaluation/run_eval.py /path/to/images --count 50000 --eval-device auto
+
+# 可选，提前生成参考集缓存，后续评估自动读取
+python evaluation/run_eval.py --prepare-ref-cache
 ```
+
+默认直接按编号从 PNG 目录读取，校验并评估前 `--count` 张，保留原有的
+`images_eval_openai.txt`。需要额外保留 `images.npz` 时加 `--save-npz`，
+仅打包时用 `--no-eval`。已有 NPZ 仍可直接交给 `evaluation/evaluator.py`。
+
+参考集的特征、流形半径和统计量默认缓存在参考文件旁的
+`<ref_stem>_eval_cache_<device>.npz`（区分 `gpu`/`cpu` 与 TensorFlow 版本）。可用 `--ref-cache <path>` 指定路径，或用
+`--no-ref-cache` 禁用。缓存正在由其他进程创建或无法写入时，本次评估直接计算。
+同机持锁进程已退出或锁龄超过 `PROMOE_REF_CACHE_LOCK_STALE_SEC`（默认 900 秒）时可恢复。
+缓存元信息校验参考集文件名、字节数、`mtime`、样本数、设备与 TensorFlow 版本，避免跨参考集误命中。
 
 - **离线/本地权重缓存**：
   - 所有训练脚本和 `sample.py` 都支持 `--vae-path`；默认自动缓存至 `pretrained_ckpt/vae/<hf_repo>/`（如 `pretrained_ckpt/vae/stabilityai--sd-vae-ft-mse/`）。
