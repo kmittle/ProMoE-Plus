@@ -1,0 +1,8 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score（母版为 s1_null）。
+
+核心改动 / Core changes（相对母版，用当前 token 替换原路由分数）:
+1. 去掉原路由分数并加入当前 token / Swap raw score for detached current token（消融 ④）。设置 `corr_router_config.use_score_input: false` 且 `use_token_input: true`：将送入矫正器的原始余弦分数置零（保留 `score_proj` 在计算图中梯度恒零），同时向每层 MoE 矫正器加入该层已 detach 的当前 conditional token 线性投影 `token_proj(sg(h))`。矫正器四路有效输入为：参考图特征、当前层 token、当前条件 `c = t + y`、反推步时间 `sigma_ref`；实际路由与门控仍使用 `s + delta`。
+2. 保持母版其余机制不变 / Parent mechanism unchanged。沿用全空类速度正反推（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`）、辅助参考前向关闭矫正器（`reference_velocity_use_corrector: false`）、真实干净图教师（`teacher_input: clean`）及 KL 仅对 s 停梯度（`align_detach_base: true`，权重 5e-4，温度 0.07）。
+3. 四卡从零训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。300K 两档指标有效后从自身检查点续训至 500K，无 300K FID 停机门槛。输出写入 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input/。

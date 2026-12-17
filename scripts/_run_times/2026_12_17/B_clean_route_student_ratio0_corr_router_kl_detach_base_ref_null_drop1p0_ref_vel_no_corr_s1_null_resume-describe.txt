@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。原实验 / Parent: scripts/_run_times/2026_12_13/B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null.sh。
+
+续跑说明 / Resume:
+1. 当前进度 / Progress。原实验已完成 300K 评估（CFG 1.0 FID 18.14 / IS 73.74，CFG 1.5 FID 6.61 / IS 165.28，两档均严格低于 30.86 / 9.73 门槛），在 500K 续训阶段于 497,800 步中断（最近保存 ckpt_step_450000.pth）。本次作为 2026_12_17 矫正器输入消融批的 B 规模完整四输入母版，优先补齐 500K 训练与评估。
+2. 原实验设置 / Original settings。全空类速度正反推（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`），辅助参考前向关闭矫正器（`reference_velocity_use_corrector: false`），真实干净图教师（`teacher_input: clean`），KL 仅对 s 停梯度（`align_detach_base: true`，权重 5e-4，温度 0.07）。矫正器保留完整四路输入（参考图、原路由分数、当前条件 c、反推步时间）。
+3. 续跑与评估 / Same-run resume。申请 4 卡前先核验原目录存在非空 ckpt_step_*.pth，固定 PROMOE_RESUME=1 和 PROMOE_PIN_RESUME_CHECKPOINT=0。公共脚本复核 300K 双 CFG 门控（< 30.86 / < 9.73）后从已有最新检查点续训至 500K，使用 `corr_reference_velocity: cfg` 采样 250 步、CFG 1.0 和 1.5 各评 50K。沿用原输出目录 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null/，保留历史输出，不重开新桶。

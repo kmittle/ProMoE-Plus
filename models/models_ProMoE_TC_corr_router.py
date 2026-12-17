@@ -14,10 +14,12 @@ The backbone inputs are detached. Optional ``use_token_input`` adds a projection
 of the detached current token. Optional ``use_reference_dwconv`` learns a
 depthwise residual on the detached reference patch embeddings before adding
 position embeddings.
-Optional ``use_reference_embedding`` and ``use_score_input`` (both True by
-default) mask the corresponding entire input with zeros in training and
-sampling. The projections and their initialization are retained, including
-the reference projection's bias. Original cosines still enter actual routing.
+Optional ``use_reference_embedding``, ``use_score_input``, ``use_condition_input``
+and ``use_reference_sigma_input`` (all True by default) mask the corresponding
+entire input with zeros in training and sampling. The projections and their
+initialization are retained, including the reference projection's bias. Original
+cosines still enter actual routing, and the DiT backbone adaLN still receives
+the real conditioning ``c = t + y``.
 Each input is projected to ``hidden_dim``, the projections are summed, then
 SiLU and a linear map to the expert scores; that output layer starts at zero.
 Optional ``delta_bound`` applies scaled tanh before ``delta_zero_mean`` subtracts
@@ -398,6 +400,7 @@ def parse_corr_router_config(corr_router_config):
     missing = [key for key in CORR_ROUTER_CONFIG_KEYS if key not in config]
     optional = {
         "previous_state_mode", "reference_mode", "use_reference_embedding", "use_score_input",
+        "use_condition_input", "use_reference_sigma_input",
         "zero_reference_at_t1000", "reference_dropout_mode",
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
         "reference_velocity_use_corrector", "previous_state_null_class",
@@ -460,6 +463,7 @@ def parse_corr_router_config(corr_router_config):
     flags = {}
     for name, default in (
         ("use_reference_embedding", True), ("use_score_input", True),
+        ("use_condition_input", True), ("use_reference_sigma_input", True),
         ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
         ("reference_velocity_use_corrector", True), ("previous_state_null_class", False),
     ):
@@ -487,6 +491,10 @@ def parse_corr_router_config(corr_router_config):
         raise ValueError(
             "corr_router_config.reference_time_mode must be one of "
             f"{REFERENCE_TIME_MODES} and must be a string"
+        )
+    if reference_time_mode == "log_gap" and not flags["use_reference_sigma_input"]:
+        raise ValueError(
+            "corr_router_config.reference_time_mode='log_gap' requires use_reference_sigma_input: true"
         )
 
     delta_bound = _validate_optional_positive_bound(config.get("delta_bound"), "delta_bound")
@@ -524,12 +532,21 @@ class RoutingCorrector(nn.Module):
 
     def __init__(self, hidden_size, num_routed_experts, hidden_dim,
                  use_reference_embedding=True, use_score_input=True, *,
+                 use_condition_input=True, use_reference_sigma_input=True,
                  delta_bound=None, delta_zero_mean=False, use_token_input=False,
                  reference_time_mode="sigma_ref",
                  use_gate_head=False, gate_delta_bound=None):
         super().__init__()
         if reference_time_mode not in REFERENCE_TIME_MODES:
             raise ValueError(f"unknown corr_router reference time mode {reference_time_mode!r}")
+        if not isinstance(use_condition_input, bool):
+            raise ValueError("use_condition_input must be a boolean")
+        if not isinstance(use_reference_sigma_input, bool):
+            raise ValueError("use_reference_sigma_input must be a boolean")
+        if reference_time_mode == "log_gap" and not use_reference_sigma_input:
+            raise ValueError(
+                "corr_router_config.reference_time_mode='log_gap' requires use_reference_sigma_input: true"
+            )
         if not isinstance(use_gate_head, bool):
             raise ValueError("use_gate_head must be a boolean")
         delta_bound = _validate_optional_positive_bound(delta_bound, "delta_bound")
@@ -538,6 +555,8 @@ class RoutingCorrector(nn.Module):
             raise ValueError("corr_router_config.gate_delta_bound requires gate_score_source: decoupled")
         self.use_reference_embedding = use_reference_embedding
         self.use_score_input = use_score_input
+        self.use_condition_input = use_condition_input
+        self.use_reference_sigma_input = use_reference_sigma_input
         self.delta_bound = delta_bound
         self.delta_zero_mean = delta_zero_mean
         self.reference_time_mode = reference_time_mode
@@ -573,6 +592,10 @@ class RoutingCorrector(nn.Module):
 
     def sample_hidden(self, condition, reference_sigma_embed):
         """The per-sample part of the hidden layer, (N, hidden_dim)."""
+        if not self.use_condition_input:
+            condition = torch.zeros_like(condition)
+        if not self.use_reference_sigma_input:
+            reference_sigma_embed = torch.zeros_like(reference_sigma_embed)
         return self.condition_proj(condition) + self.reference_sigma_proj(reference_sigma_embed)
 
     def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None, *,
@@ -680,7 +703,8 @@ class CorrRouterBlockMixin:
         _moe_runtime_state(self)["corr_delta"] = value
 
     def init_corr_router(self, hidden_dim, generator, use_reference_embedding=True, use_score_input=True,
-                         *, delta_bound=None, delta_zero_mean=False, use_token_input=False,
+                         *, use_condition_input=True, use_reference_sigma_input=True,
+                         delta_bound=None, delta_zero_mean=False, use_token_input=False,
                          gate_score_source="corrected", gate_delta_bound=None,
                          reference_time_mode="sigma_ref"):
         if self.router_weight_mode != "identity":
@@ -705,6 +729,8 @@ class CorrRouterBlockMixin:
             self.corrector = RoutingCorrector(
                 self.hidden_size, self.num_routed_experts, hidden_dim,
                 use_reference_embedding=use_reference_embedding, use_score_input=use_score_input,
+                use_condition_input=use_condition_input,
+                use_reference_sigma_input=use_reference_sigma_input,
                 delta_bound=delta_bound, delta_zero_mean=delta_zero_mean, use_token_input=use_token_input,
                 reference_time_mode=reference_time_mode,
                 use_gate_head=(gate_score_source == "decoupled"),
@@ -1121,6 +1147,8 @@ class DiT(nn.Module):
                 settings["hidden_dim"], generator,
                 use_reference_embedding=settings["use_reference_embedding"],
                 use_score_input=settings["use_score_input"],
+                use_condition_input=settings["use_condition_input"],
+                use_reference_sigma_input=settings["use_reference_sigma_input"],
                 delta_bound=settings["delta_bound"],
                 delta_zero_mean=settings["delta_zero_mean"],
                 use_token_input=settings["use_token_input"],

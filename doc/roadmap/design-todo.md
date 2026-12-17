@@ -1,5 +1,21 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## B/L 规模矫正器输入渐进减法与当前 token 替换消融（2026-12-17）
+
+[12 月 17 日启动表](../../scripts/_run_times/2026_12_17/commands.md) 以全空类速度正反推、真实干净图教师的统一主线（`s1_null`、`drop1p0`、`ref_vel_no_corr`、`align_detach_base: true`）为共同母版，在 B 和 L 两个规模上同步执行 4 组矫正器输入消融（共 8 组 4 卡新训练），并将第 1 行留给此前于 497,800 步中断的 B 规模 `s1_null` 母版续跑，以补齐 B 规模 500K 完整四输入对照。
+
+| 顺序 | 消融臂 | 配置后缀 | 相对母版 `corr_router_config` 改动 | 矫正器保留输入 |
+|---|---|---|---|---|
+| 1 | B 母版续跑 | `_s1_null`（仅启动脚本加 `_resume`） | 无。497,800 步中断时最近保存的是 450K 检查点。复核 300K 门槛后，从原目录最新有效检查点续训至 500K。 | 参考图、原路由分数、当前条件 c、反推步时间 |
+| 2 / 6 | ① 去原路由分数 | `_no_score` | `use_score_input: false` | 参考图、当前条件 c、反推步时间 |
+| 3 / 7 | ② 去分数与反推步时间 | `_no_score_no_ref_sigma` | `use_score_input: false`、`use_reference_sigma_input: false` | 参考图、当前条件 c |
+| 4 / 8 | ③ 仅保留参考图 | `_no_score_no_ref_sigma_no_cond` | `use_score_input: false`、`use_reference_sigma_input: false`、`use_condition_input: false` | 仅参考图 |
+| 5 / 9 | ④ 去分数加当前 token | `_no_score_token_input` | `use_score_input: false`、`use_token_input: true` | 参考图、当前 token、当前条件 c、反推步时间 |
+
+新增两个默认 `true` 的输入屏蔽开关：`corr_router_config.use_condition_input` 和 `use_reference_sigma_input`（仅改动 `models/models_ProMoE_TC_corr_router.py`）。与既有的 `use_reference_embedding` / `use_score_input` 一致，关闭时在训练与采样中将送入矫正器对应投影层的输入置零，保留投影层在计算图中且权重梯度恒零以兼容 DDP；DiT 主干 adaLN 仍使用真实条件 `c = t + y`，实际路由与门控仍使用 `s + delta`。当 `reference_time_mode: log_gap` 时禁止关闭 `use_reference_sigma_input`。
+
+八组新实验均 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4，300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步、CFG 1.0/1.5 各评 50K。B 规模仅当 300K 两档 FID 严格低于 30.86 / 9.73 时续训自身至 500K（含第 1 行母版续跑复核）；L 规模无 300K FID 停机门槛，300K 指标有效后直接续训自身至 500K。
+
 ## L/XL 规模续跑与新实验优先级（2026-12-16）
 
 [12 月 16 日启动表](../../scripts/_run_times/2026_12_16/commands.md) 按以下顺序列出 10 个四卡 L 入口和 2 个八卡 XL 入口（两组 XL 排在 12 月 9 日 `_v2` 续跑之前）。进度取自服务器中断时的记录。
