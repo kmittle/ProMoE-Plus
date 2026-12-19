@@ -8,8 +8,8 @@
 
 | 顺序 | 规模 | 配置后缀 | 相对 `s1_null` 母版 `corr_router_config` 改动 | 矫正器有效输入 |
 |---|---|---|---|---|
-| 1 / 3 | B / L | `_ref_token_only` | `use_score_input: false`、`use_reference_sigma_input: false`、`use_condition_input: false`、`use_token_input: true` | 仅参考图 `e` + 当前 block 表征 `h` |
-| 2 / 4 | B / L | `_ref_token_delta_sigma` | `use_score_input: false`、`use_condition_input: false`、`use_token_input: true`、`reference_time_mode: delta_sigma` | 参考图 `e` + 当前 block 表征 `h` + 步距正余弦 `SinCos(1000·Δσ)` |
+| 1 / 2 | B / L | `_ref_token_only` | `use_score_input: false`、`use_reference_sigma_input: false`、`use_condition_input: false`、`use_token_input: true` | 仅参考图 `e` + 当前 block 表征 `h` |
+| 3 / 4 | B / L | `_ref_token_delta_sigma` | `use_score_input: false`、`use_condition_input: false`、`use_token_input: true`、`reference_time_mode: delta_sigma` | 参考图 `e` + 当前 block 表征 `h` + 步距正余弦 `SinCos(1000·Δσ)` |
 
 新增的 `reference_time_mode: delta_sigma` 在 `models/models_ProMoE_TC_corr_router.py` 中直接对 `1000 * max(sigma_ref - sigma, 0)` 做无参数标准正余弦编码，跳过主干 `t_embedder.mlp` 和 `log1p`。编码维度 D 取模型的 `hidden_size`（B 为 768，L 为 1024），各层矫正器使用 `reference_sigma_proj: Linear(D, 256)`。同一规模的两组实验参数形状相同，初始权重逐 bit 一致。`reference_time_mode` 非 `sigma_ref` 时禁止关闭 `use_reference_sigma_input`。
 
