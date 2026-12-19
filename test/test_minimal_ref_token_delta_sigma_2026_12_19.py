@@ -280,8 +280,8 @@ class MinimalRefTokenDeltaSigmaManifestTests(unittest.TestCase):
 
         expected_order = [
             (f"{scale}_{BASE_STEM}_{suf}", scale)
-            for suf, _ in ARMS
             for scale in ("B", "L")
+            for suf, _ in ARMS
         ]
         self.assertEqual({p.stem for p in (ROOT / RUNS).glob("*.sh")}, {item[0] for item in expected_order})
 
