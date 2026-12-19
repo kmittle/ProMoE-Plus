@@ -115,3 +115,41 @@ promoe_300k_fid_gate() {
     fi
     echo "300K gate PASS: both CFG FIDs strictly beat the baseline; continuation to 500K is allowed."
 }
+
+# Scale-specific 300K CFG 1.0 FID gate (for L/XL where strong models saturate
+# at CFG 1.5). Both CFG 1.0 and 1.5 evaluations must exist and be valid; only
+# CFG 1.0 FID must strictly beat LIMIT. Return 0=PASS, 1=STOP, 2=ERROR.
+promoe_300k_cfg1_fid_gate() {
+    local sample_base=$1 limit=${2-} scale fid cfg1_fid=""
+    local files=()
+    if ! promoe_metric_is_finite_nonnegative "$limit" \
+        || ! awk -v limit="$limit" 'BEGIN { exit !(limit + 0 > 0) }'; then
+        echo "ERROR: 300K CFG 1.0 gate requires a positive finite FID limit; got ${limit:-<empty>}" >&2
+        return 2
+    fi
+    for scale in 1.0 1.5; do
+        files=()
+        mapfile -t files < <(find "${sample_base}/step300000" -mindepth 2 -maxdepth 2 \
+            -path "*_cfg${scale}_*/images_eval_openai.txt" -print 2>/dev/null || true)
+        if [[ ${#files[@]} -ne 1 ]]; then
+            echo "ERROR: 300K gate requires exactly one CFG=${scale} evaluation; found ${#files[@]}" >&2
+            return 2
+        fi
+        if ! promoe_eval_file_metrics_valid "${files[0]}"; then
+            echo "ERROR: 300K gate has missing or invalid FID/IS for CFG=${scale}: ${files[0]}" >&2
+            return 2
+        fi
+        fid="$(promoe_eval_file_fid "${files[0]}")"
+        if [[ "$scale" == "1.0" ]]; then
+            cfg1_fid="$fid"
+            echo "300K baseline comparison: CFG=1.0 FID=${fid}; required FID < ${limit}"
+        else
+            echo "300K evaluation recorded: CFG=1.5 FID=${fid} (not threshold-gated)"
+        fi
+    done
+    if ! awk -v fid="$cfg1_fid" -v limit="$limit" 'BEGIN { exit !(fid + 0 < limit + 0) }'; then
+        echo "300K gate STOP: CFG 1.0 FID must strictly beat ${limit}; no continuation to 500K."
+        return 1
+    fi
+    echo "300K gate PASS: CFG 1.0 FID strictly beats ${limit}; continuation to 500K is allowed."
+}

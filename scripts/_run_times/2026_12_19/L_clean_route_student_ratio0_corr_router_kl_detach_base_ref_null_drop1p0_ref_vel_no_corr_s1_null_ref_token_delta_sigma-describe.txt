@@ -1,0 +1,8 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only（与 s1_null 母版同底座）。
+
+核心改动 / Core changes（相对实验 1 单变量加入相对步距编码）:
+1. 极简双输入 + 相对步距正余弦编码 / Two-input corrector + sinusoidal delta-sigma。相对 `ref_token_only` 仅重新启用 `use_reference_sigma_input: true`（默认）并设置 `reference_time_mode: delta_sigma`：将相对步距 `1000 * max(sigma_ref - sigma, 0)` 直接经无参数标准正余弦编码（维度 `D=1024`，跳过主干 `t_embedder.mlp`，不做 `log1p`）送入各层矫正器的 `reference_sigma_proj: Linear(1024, 256)`，与实验 1 保持完全相同的参数形状和随机初始化。原路由分数与当前条件 `c = t + y` 仍屏蔽（DiT 主干 adaLN 保留真实 `c`）。
+2. 保持母版其余机制不变 / Parent mechanism unchanged。沿用全空类速度正反推（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`）、既有 6 档反推步长（`skip_intervals: [1, 4, 5, 10, 20, 50]`）、辅助参考前向关闭矫正器（`reference_velocity_use_corrector: false`）、真实干净图教师（`teacher_input: clean`）及 KL 仅对 s 停梯度（`align_detach_base: true`，权重 5e-4，温度 0.07）。
+3. 四卡从零训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。300K 两档指标有效且 CFG 1.0 FID 严格低于 14.29（官方 ProMoE-L 300K 基线；CFG 1.5 因强 L 模型过饱和不卡门槛）时才续训自身至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma/。

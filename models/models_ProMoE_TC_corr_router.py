@@ -35,7 +35,10 @@ groups its clusters by that corrected selection; its InfoNCE matrix
 The corrector's reference-time input is the timestep embedding of
 ``sigma_ref`` by default.  ``reference_time_mode: log_gap`` replaces only
 that input with a fixed 66-dimensional encoding of the continuous gap between
-the current timestep and ``sigma_ref``.
+the current timestep and ``sigma_ref``; ``reference_time_mode: delta_sigma``
+replaces only that input with a fixed ``hidden_size``-dimensional standard
+sinusoidal embedding of ``1000 * max(sigma_ref - sigma, 0)`` without passing
+through the backbone ``t_embedder`` MLP.
 
 The reference.  By default, at sampling step i it is the previous step's conditional
 prediction, ``x0_hat = x_{i-1} - sigma_{i-1} * v_{i-1}`` with
@@ -252,7 +255,7 @@ class _ReferenceStepPlan:
 CORR_ROUTER_CONFIG_KEYS = ("hidden_dim", "skip_intervals", "no_reference_prob")
 CURRENT_REFERENCE_MODES = ("current", "current_history", "current_refined")
 GATE_SCORE_SOURCES = ("corrected", "base", "decoupled")
-REFERENCE_TIME_MODES = ("sigma_ref", "log_gap")
+REFERENCE_TIME_MODES = ("sigma_ref", "log_gap", "delta_sigma")
 LOG_GAP_EMBED_DIM = 66
 # The conference block sends the dropped class label to the unconditional expert.
 UNCOND_LABEL = 1000
@@ -492,9 +495,9 @@ def parse_corr_router_config(corr_router_config):
             "corr_router_config.reference_time_mode must be one of "
             f"{REFERENCE_TIME_MODES} and must be a string"
         )
-    if reference_time_mode == "log_gap" and not flags["use_reference_sigma_input"]:
+    if reference_time_mode != "sigma_ref" and not flags["use_reference_sigma_input"]:
         raise ValueError(
-            "corr_router_config.reference_time_mode='log_gap' requires use_reference_sigma_input: true"
+            f"corr_router_config.reference_time_mode={reference_time_mode!r} requires use_reference_sigma_input: true"
         )
 
     delta_bound = _validate_optional_positive_bound(config.get("delta_bound"), "delta_bound")
@@ -543,9 +546,9 @@ class RoutingCorrector(nn.Module):
             raise ValueError("use_condition_input must be a boolean")
         if not isinstance(use_reference_sigma_input, bool):
             raise ValueError("use_reference_sigma_input must be a boolean")
-        if reference_time_mode == "log_gap" and not use_reference_sigma_input:
+        if reference_time_mode != "sigma_ref" and not use_reference_sigma_input:
             raise ValueError(
-                "corr_router_config.reference_time_mode='log_gap' requires use_reference_sigma_input: true"
+                f"corr_router_config.reference_time_mode={reference_time_mode!r} requires use_reference_sigma_input: true"
             )
         if not isinstance(use_gate_head, bool):
             raise ValueError("use_gate_head must be a boolean")
@@ -565,7 +568,7 @@ class RoutingCorrector(nn.Module):
         self.reference_proj = nn.Linear(hidden_size, hidden_dim)
         self.score_proj = nn.Linear(num_routed_experts, hidden_dim, bias=False)
         self.condition_proj = nn.Linear(hidden_size, hidden_dim, bias=False)
-        reference_time_dim = hidden_size if reference_time_mode == "sigma_ref" else LOG_GAP_EMBED_DIM
+        reference_time_dim = LOG_GAP_EMBED_DIM if reference_time_mode == "log_gap" else hidden_size
         self.reference_sigma_proj = nn.Linear(reference_time_dim, hidden_dim, bias=False)
         self.out = nn.Linear(hidden_dim, num_routed_experts)
         self.gate_out = nn.Linear(hidden_dim, num_routed_experts) if use_gate_head else None
@@ -1268,20 +1271,25 @@ class DiT(nn.Module):
             reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS).detach()
         else:
             if timestep is None:
-                raise ValueError("corr_router log_gap reference time needs the current timestep")
+                raise ValueError(f"corr_router {self.reference_time_mode} reference time needs the current timestep")
             current_sigma = timestep.reshape(-1).to(device=reference_sigma.device, dtype=torch.float32)
             if self.reference_mode in ("current", "current_refined"):
-                delta_sigma = torch.zeros_like(reference_sigma, dtype=torch.float32)
+                delta_sigma = torch.zeros_like(reference_sigma.reshape(-1), dtype=torch.float32)
             else:
                 delta_sigma = (
                     reference_sigma.reshape(-1).float() - current_sigma / NUM_TRAIN_TIMESTEPS
                 ).clamp_min(0.0)
-            u = torch.log1p(delta_sigma * NUM_TRAIN_TIMESTEPS)
-            positional = TimestepEmbedder.timestep_embedding(u * 4.0, dim=64, max_period=100)
-            normalized = torch.stack(
-                (delta_sigma, u / math.log(NUM_TRAIN_TIMESTEPS + 1.0)), dim=1
-            )
-            reference_sigma_embed = torch.cat((positional, normalized), dim=1).to(dtype=c.dtype).detach()
+            if self.reference_time_mode == "delta_sigma":
+                reference_sigma_embed = TimestepEmbedder.timestep_embedding(
+                    delta_sigma * NUM_TRAIN_TIMESTEPS, dim=c.shape[-1]
+                ).to(dtype=c.dtype).detach()
+            else:
+                u = torch.log1p(delta_sigma * NUM_TRAIN_TIMESTEPS)
+                positional = TimestepEmbedder.timestep_embedding(u * 4.0, dim=64, max_period=100)
+                normalized = torch.stack(
+                    (delta_sigma, u / math.log(NUM_TRAIN_TIMESTEPS + 1.0)), dim=1
+                )
+                reference_sigma_embed = torch.cat((positional, normalized), dim=1).to(dtype=c.dtype).detach()
         context = {
             "reference_embed": reference_embed,
             "condition": c.detach(),

@@ -43,3 +43,6 @@ latent_paths_cache.txt
 
 # Local illustration work
 /_illustration/
+
+# Separate paper subproject (nested git repository)
+/ProMoE-Plus-Paper/

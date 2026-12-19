@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Shared template pipeline for L/XL-scale clean_route + corr_router training arms.
-# L/XL have no 300K FID performance gate (no same-scale 300K baseline exists):
-# always evaluate 300K (CFG 1.0/1.5, 50K each) and continue to 500K once valid
-# 300K metrics exist. Missing/invalid metrics still fail.
+# Always evaluates 300K (CFG 1.0/1.5, 50K each); missing/invalid metrics fail.
+# When CFG1_300K_FID_GATE_LIMIT is set (e.g. 14.29 for ProMoE-L 300K CFG 1.0),
+# continuation past 300K requires CFG 1.0 FID strictly below that limit while
+# keeping CFG 1.5 ungated (strong L/XL models saturate at CFG 1.5). Legacy
+# callers leave CFG1_300K_FID_GATE_LIMIT unset to keep no 300K FID stop.
 # The caller supplies CONFIG, LOG, and REPO_ROOT.
 cd "$REPO_ROOT"
 source "${REPO_ROOT}/scripts/_python_env.sh"
@@ -16,6 +18,7 @@ export PROMOE_LATENT_PATH="${PROMOE_LATENT_PATH:-/mnt/data2/yujie/code/Dataset/I
 
 RESUME="${PROMOE_RESUME:-0}"
 PIN_RESUME="${PROMOE_PIN_RESUME_CHECKPOINT:-0}"
+CFG1_300K_FID_GATE_LIMIT="${CFG1_300K_FID_GATE_LIMIT:-}"
 if [[ "$RESUME" != "0" && "$RESUME" != "1" ]]; then
     echo "ERROR: PROMOE_RESUME must be 0 or 1, got: ${RESUME}" >&2
     exit 1
@@ -23,6 +26,13 @@ fi
 if [[ "$PIN_RESUME" != "0" && "$PIN_RESUME" != "1" ]]; then
     echo "ERROR: PROMOE_PIN_RESUME_CHECKPOINT must be 0 or 1, got: ${PIN_RESUME}" >&2
     exit 1
+fi
+if [[ -n "$CFG1_300K_FID_GATE_LIMIT" ]]; then
+    if ! promoe_metric_is_finite_nonnegative "$CFG1_300K_FID_GATE_LIMIT" \
+        || ! awk -v limit="$CFG1_300K_FID_GATE_LIMIT" 'BEGIN { exit !(limit + 0 > 0) }'; then
+        echo "ERROR: CFG1_300K_FID_GATE_LIMIT must be a positive finite number, got: ${CFG1_300K_FID_GATE_LIMIT}" >&2
+        exit 1
+    fi
 fi
 
 PYTHON="${PROMOE_TRAIN_PYTHON}"
@@ -148,6 +158,26 @@ step_already_evaluated() {
     done
 }
 
+# Recheck measured 300K results before any post-300K phase, including on resume.
+# When CFG1_300K_FID_GATE_LIMIT is set, a valid result that fails the gate stops
+# normally (exit 0); missing/malformed metrics fail with exit 2.
+check_300k_cfg1_gate_or_stop() {
+    local gate_output gate_status=0
+    if ! step_already_evaluated 300000; then
+        echo "ERROR: missing or invalid configured 300K evaluations under ${SAMPLE_BASE}/step300000" | tee -a "$LOG" >&2
+        return 2
+    fi
+    if [[ -z "$CFG1_300K_FID_GATE_LIMIT" ]]; then
+        return 0
+    fi
+    gate_output="$(promoe_300k_cfg1_fid_gate "$SAMPLE_BASE" "$CFG1_300K_FID_GATE_LIMIT" 2>&1)" || gate_status=$?
+    printf '%s\n' "$gate_output" | tee -a "$LOG"
+    if [[ "$gate_status" == "1" ]]; then
+        exit 0
+    fi
+    return "$gate_status"
+}
+
 # ── Helper: record which code this phase runs ────────────────────────────────
 log_code_version() {
     {
@@ -195,12 +225,16 @@ sample_and_eval_step() {
 # ══════════════════════════════════════════════════════════════════════════════
 # Sequential pipeline: train → stop → sample + eval → resume → ... (no 300K FID stop)
 # ══════════════════════════════════════════════════════════════════════════════
+GATE_DESC="no 300K FID stop"
+if [[ -n "$CFG1_300K_FID_GATE_LIMIT" ]]; then
+    GATE_DESC="300K CFG 1.0 FID < ${CFG1_300K_FID_GATE_LIMIT}"
+fi
 if [[ "$RESUME" == "1" ]]; then
     echo "============================================================" | tee -a "$LOG"
-    echo "Resuming sequential pipeline (L/XL-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
+    echo "Resuming sequential pipeline (L/XL-scale, ${GATE_DESC}): ${MODEL_NAME}" | tee -a "$LOG"
 else
     echo "============================================================" | tee "$LOG"
-    echo "Sequential pipeline (L/XL-scale, no 300K FID stop): ${MODEL_NAME}" | tee -a "$LOG"
+    echo "Sequential pipeline (L/XL-scale, ${GATE_DESC}): ${MODEL_NAME}" | tee -a "$LOG"
 fi
 echo "Config: ${CONFIG}" | tee -a "$LOG"
 echo "Latents: ${PROMOE_LATENT_PATH}" | tee -a "$LOG"
@@ -226,13 +260,10 @@ for i in "${!ALL_STEPS[@]}"; do
         continue
     fi
 
-    # L/XL have no 300K FID threshold gate, but valid 300K evaluations remain
-    # required before continuing into any post-300K phase.
+    # Recheck 300K evaluations (and optional CFG 1.0 FID gate) before any
+    # post-300K phase, including when resuming with saved checkpoints.
     if (( step > 300000 )); then
-        if ! step_already_evaluated 300000; then
-            echo "ERROR: missing or invalid configured 300K evaluations under ${SAMPLE_BASE}/step300000" | tee -a "$LOG" >&2
-            exit 2
-        fi
+        check_300k_cfg1_gate_or_stop
     fi
 
     # For intermediate steps: num_steps = step + 1 (train through step, save, exit).

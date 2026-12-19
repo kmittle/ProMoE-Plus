@@ -54,6 +54,62 @@ class BaselineGateTests(unittest.TestCase):
                 self.assertIn("ERROR", result.stderr)
                 self.assertNotIn("gate PASS", result.stdout)
 
+    def run_cfg1_gate(self, base, limit):
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; promoe_300k_cfg1_fid_gate "$2" "$3"', "bash", str(HELPER), str(base), limit],
+            text=True, capture_output=True, timeout=10,
+        )
+
+    def test_cfg1_gate_checks_only_cfg1_threshold_while_requiring_both_valid(self):
+        cases = (
+            ("5.01", "6.08", "14.29", 0),
+            ("14.28", "99.0", "14.29", 0),
+            ("0", "50.0", "14.29", 0),
+            ("14.29", "2.0", "14.29", 1),
+            ("15.0", "2.0", "14.29", 1),
+            ("11.53", "6.0", "11.54", 0),
+            ("11.54", "2.0", "11.54", 1),
+        )
+        for fid1, fid15, limit, code in cases:
+            with self.subTest(fid1=fid1, fid15=fid15, limit=limit), tempfile.TemporaryDirectory(
+                dir=ROOT / "test", prefix=".fid_cfg1_gate_"
+            ) as directory:
+                base = Path(directory)
+                self.write_result(base, "1.0", fid1)
+                self.write_result(base, "1.5", fid15)
+                result = self.run_cfg1_gate(base, limit)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertIn("PASS" if code == 0 else "STOP", result.stdout)
+                self.assertIn(f"required FID < {limit}", result.stdout)
+                self.assertIn("not threshold-gated", result.stdout)
+
+    def test_cfg1_gate_rejects_bad_limits_and_missing_or_invalid_metrics(self):
+        for bad_limit in ("", "0", "-1", "nan", "1e309", "abc"):
+            with self.subTest(bad_limit=bad_limit), tempfile.TemporaryDirectory(
+                dir=ROOT / "test", prefix=".fid_cfg1_gate_bad_"
+            ) as directory:
+                base = Path(directory)
+                self.write_result(base, "1.0", "5.0")
+                self.write_result(base, "1.5", "5.0")
+                result = self.run_cfg1_gate(base, bad_limit)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("ERROR", result.stderr)
+
+        for case in ("missing_cfg15", "nan_cfg15", "duplicate_cfg10"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(
+                dir=ROOT / "test", prefix=".fid_cfg1_gate_err_"
+            ) as directory:
+                base = Path(directory)
+                self.write_result(base, "1.0", "5.0")
+                if case == "duplicate_cfg10":
+                    self.write_result(base, "1.0", "6.0", seed=1)
+                    self.write_result(base, "1.5", "5.0")
+                elif case == "nan_cfg15":
+                    self.write_result(base, "1.5", "nan")
+                result = self.run_cfg1_gate(base, "14.29")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("ERROR", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

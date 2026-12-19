@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input（与 s1_null 母版同底座）。
+
+核心改动 / Core changes（相对母版，极简双输入矫正器）:
+1. 极简双输入 / Minimal two-input corrector（仅参考图 + 当前 block 表征）。设置 `use_score_input: false`、`use_reference_sigma_input: false`、`use_condition_input: false`、`use_token_input: true`：训练与采样中将矫正器的原路由分数、当前条件 `c = t + y` 与反推步时间三路输入置零（对应投影保留在计算图中且梯度恒零以兼容 DDP），矫正器仅比较跨步参考图特征 `e` 与当前 MoE block 的 detached token 表征 `h`（隐藏维 256，输出层零初始化）。DiT 主干 adaLN 仍接收真实 `c = t + y`，实际选路与门控仍使用 `s + delta`。
+2. 保持母版其余机制不变 / Parent mechanism unchanged。沿用全空类速度正反推（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`）、既有 6 档反推步长（`skip_intervals: [1, 4, 5, 10, 20, 50]`）、辅助参考前向关闭矫正器（`reference_velocity_use_corrector: false`）、真实干净图教师（`teacher_input: clean`）及 KL 仅对 s 停梯度（`align_detach_base: true`，权重 5e-4，温度 0.07）。
+3. 四卡从零训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only/。

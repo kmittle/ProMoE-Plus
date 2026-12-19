@@ -1,5 +1,20 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## B/L 规模极简双输入矫正器与相对步距正余弦消融（2026-12-19）
+
+12 月 17 日的消融④在①的基础上加入当前 token 表征 `h`，B 规模 300K 的两档 FID 均下降。两组都保留了当前条件 `c` 和参考时间 `r`。本批验证去掉这两路输入后能否保留收益，并对比加入相对步距 `Δσ` 的效果。
+
+[12 月 19 日启动表](../../scripts/_run_times/2026_12_19/commands.md)沿用全空类速度正反推、真实干净图教师的 `s1_null` 母版，固定 `drop1p0`、`ref_vel_no_corr`、`align_detach_base: true`、`skip_intervals: [1, 4, 5, 10, 20, 50]` 和 `hidden_dim: 256`。B 和 L 各安排两组四卡从零训练实验。
+
+| 顺序 | 规模 | 配置后缀 | 相对 `s1_null` 母版 `corr_router_config` 改动 | 矫正器有效输入 |
+|---|---|---|---|---|
+| 1 / 3 | B / L | `_ref_token_only` | `use_score_input: false`、`use_reference_sigma_input: false`、`use_condition_input: false`、`use_token_input: true` | 仅参考图 `e` + 当前 block 表征 `h` |
+| 2 / 4 | B / L | `_ref_token_delta_sigma` | `use_score_input: false`、`use_condition_input: false`、`use_token_input: true`、`reference_time_mode: delta_sigma` | 参考图 `e` + 当前 block 表征 `h` + 步距正余弦 `SinCos(1000·Δσ)` |
+
+新增的 `reference_time_mode: delta_sigma` 在 `models/models_ProMoE_TC_corr_router.py` 中直接对 `1000 * max(sigma_ref - sigma, 0)` 做无参数标准正余弦编码，跳过主干 `t_embedder.mlp` 和 `log1p`。编码维度 D 取模型的 `hidden_size`（B 为 768，L 为 1024），各层矫正器使用 `reference_sigma_proj: Linear(D, 256)`。同一规模的两组实验参数形状相同，初始权重逐 bit 一致。`reference_time_mode` 非 `sigma_ref` 时禁止关闭 `use_reference_sigma_input`。
+
+四组均 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4，300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步、CFG 1.0/1.5 各评 50K。B 规模仅当 300K 两档 FID 严格低于 30.86 / 9.73 时续训自身至 500K；L 规模启用新的单档 300K 门控（`CFG1_300K_FID_GATE_LIMIT=14.29`，要求两档评估均有效且 CFG 1.0 FID 严格低于官方 ProMoE-L 300K 基线 `14.29`，不对 CFG 1.5 设阈值以避免强模型过饱和误杀，恢复时复核）。
+
 ## B/L 规模矫正器输入渐进减法与当前 token 替换消融（2026-12-17）
 
 [12 月 17 日启动表](../../scripts/_run_times/2026_12_17/commands.md) 以全空类速度正反推、真实干净图教师的统一主线（`s1_null`、`drop1p0`、`ref_vel_no_corr`、`align_detach_base: true`）为共同母版，在 B 和 L 两个规模上同步执行 4 组矫正器输入消融（共 8 组 4 卡新训练），并将第 1 行留给此前于 497,800 步中断的 B 规模 `s1_null` 母版续跑，以补齐 B 规模 500K 完整四输入对照。

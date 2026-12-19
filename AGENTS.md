@@ -62,6 +62,7 @@ Main code layout:
 - `tb_smoke_200/`, `tb_smoke_500/`: TensorBoard/`TrainingMonitor` smoke harnesses for selected cross-alignment configs.
 - `research_on_expert_learning_signal_balance/`: retained research note and the shared `git_provenance.py` utility. The former credit-rate continuation implementation, configs, launchers, and tests were removed; do not treat archived continuation outputs as experiments or paper evidence.
 - `REPA/` (uppercase): separate upstream-style subproject with its own docs and `AGENTS.md`.
+- `ProMoE-Plus-Paper/`: separate gitignored paper subproject (nested Git repository); ignore and treat as out of scope unless explicitly requested.
 
 Top-level wrappers:
 
@@ -248,9 +249,16 @@ separately trained "fresh routing baseline" is void and must not be used for
 comparisons or gates. These B baselines do not apply to L/XL. The
 [ICLR 2026 conference paper, Table 3](https://proceedings.iclr.cc/paper_files/paper/2026/file/2847043899e1171183ceadf86bdbb280-Paper-Conference.pdf#page=7)
 reports Rectified Flow 500K FIDs (CFG 1.0 / 1.5) of `11.61 / 2.79` for L
-and `9.44 / 2.59` for XL. No L/XL 300K baseline is provided; never use these
-500K values as 300K thresholds. By user decision L/XL are evaluated at 300K
-and 500K and are never stopped by their 300K FID.
+and `9.44 / 2.59` for XL. Table 3 does not give L/XL 300K baselines.
+Never use the 500K values as 300K thresholds.
+
+L/XL require valid FID and IS at both CFG 1.0 and 1.5 at 300K. The two
+2026-12-19 L semantic scripts (`ref_token_only` and `ref_token_delta_sigma`)
+set `CFG1_300K_FID_GATE_LIMIT="14.29"` before sourcing the shared pipeline.
+They continue only when the 300K CFG 1.0 FID is strictly below 14.29.
+Recheck the gate before any later phase, including on resume with a saved
+500K checkpoint. CFG 1.5 has no performance threshold for L/XL. Legacy
+L/XL scripts leave the limit unset and continue after valid 300K evaluations.
 
 Every active combination experiment must be training-from-scratch with
 `global_seed: 0`, global batch `256`, learning rate `1e-4`, and
@@ -259,7 +267,7 @@ the user-approved exception: 2 GPUs for its combination arms and the LS-Reg
 global-count run, and 300K + 500K evaluation without a gate). It must evaluate 300K at CFG 1.0 and
 1.5 with 50K samples. For B-scale candidates without a documented exception,
 both 300K FIDs must strictly beat the canonical Base gate (`30.86`/`9.73`)
-to continue to 500K. L/XL are explicitly exempt as described above.
+to continue to 500K. L/XL follow the scale-specific rules above.
 Do not infer success or failure from 50K/200K checkpoints, training loss, or
 an auxiliary loss alone.
 
