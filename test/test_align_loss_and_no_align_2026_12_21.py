@@ -1,4 +1,4 @@
-"""CPU contracts for 2026-12-21 B {e,h} no-align (Corr. Only) and MSE score-regression batch."""
+"""CPU contracts for the 2026-12-21 B no-align and MSE arms with and without delta_sigma."""
 import copy
 import os
 from pathlib import Path
@@ -23,16 +23,25 @@ from utils import deep_update
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = Path("scripts/_run_times/2026_12_21")
-PARENT_STEM = (
+BASE_STEM = (
     "B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_"
-    "drop1p0_ref_vel_no_corr_s1_null_ref_token_only"
+    "drop1p0_ref_vel_no_corr_s1_null_ref_token"
 )
+DELTA_PARENT = f"{BASE_STEM}_delta_sigma"
+ONLY_PARENT = f"{BASE_STEM}_only"
+PARENTS = (DELTA_PARENT, ONLY_PARENT)
 MODEL_NAME = "ProMoE_TC_B_clean_route_corr_router"
 EXPECTED_LATENT_PATH = "/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz"
 
-ARMS = (
+LOSS_VARIANTS = (
     ("no_align", {"align_lam": 0.0}),
     ("align_mse", {"align_loss_type": "mse", "align_lam": 0.005}),
+)
+# Launch order in commands.md, with the two delta_sigma experiments first.
+ARMS = tuple(
+    (parent, f"{parent}_{suffix}", overrides)
+    for parent in PARENTS
+    for suffix, overrides in LOSS_VARIANTS
 )
 
 
@@ -73,7 +82,7 @@ def make_batch(seed=11, labels=(0, 1000, 2, 3)):
 
 class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
     def test_align_loss_type_validation_and_subclass_guards(self):
-        base_clean = load_yaml(PARENT_STEM)["DiT_B_config"]["clean_route_config"]
+        base_clean = load_yaml(ONLY_PARENT)["DiT_B_config"]["clean_route_config"]
         base_clean_only = {
             k: v for k, v in base_clean.items()
             if k not in ("align_detach_base", "align_detach_correction", "teacher_input")
@@ -90,7 +99,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
 
         # Subclasses with KL-specific overrides reject non-kl align_loss_type.
         merged = copy.deepcopy(cfg)
-        deep_update(merged, load_yaml(PARENT_STEM))
+        deep_update(merged, load_yaml(ONLY_PARENT))
         moe = copy.deepcopy(merged["DiT_B_config"]["MoE_config"])
         moe.moe_intermediate_size = moe.shared_expert_intermediate_size = 32
         common = dict(h.MODEL_KWARGS)
@@ -114,24 +123,28 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
                 )
 
     def test_bit_identical_init_across_kl_no_align_and_mse(self):
-        m_kl = tiny_model(PARENT_STEM, full_depth=False, seed=23, perturb=False)
-        m_no = tiny_model(f"{PARENT_STEM}_no_align", full_depth=False, seed=23, perturb=False)
-        m_mse = tiny_model(f"{PARENT_STEM}_align_mse", full_depth=False, seed=23, perturb=False)
-        for label, other in (("no_align", m_no), ("align_mse", m_mse)):
-            p_ref = list(m_kl.named_parameters())
-            p_oth = list(other.named_parameters())
-            self.assertEqual(len(p_ref), len(p_oth), label)
-            for (n1, t1), (n2, t2) in zip(p_ref, p_oth):
-                self.assertEqual(n1, n2, label)
-                self.assertEqual(t1.shape, t2.shape, f"{label}:{n1}")
-                self.assertTrue(torch.equal(t1, t2), f"init mismatch for {label}:{n1}")
+        for parent in PARENTS:
+            reference = dict(tiny_model(parent, seed=23, perturb=False).named_parameters())
+            for suffix, _ in LOSS_VARIANTS:
+                stem = f"{parent}_{suffix}"
+                with self.subTest(stem=stem):
+                    actual = dict(tiny_model(stem, seed=23, perturb=False).named_parameters())
+                    self.assertEqual(list(reference), list(actual))
+                    for name, param in reference.items():
+                        self.assertEqual(param.shape, actual[name].shape, name)
+                        self.assertTrue(torch.equal(param, actual[name]), f"init mismatch for {name}")
 
     def test_no_align_zero_teacher_gradient_and_passive_diagnostics(self):
+        for parent in PARENTS:
+            with self.subTest(parent=parent):
+                self._check_no_align(parent)
+
+    def _check_no_align(self, parent):
         x, t, y, z, noise, sigma = make_batch(seed=31)
         scaler = torch.amp.GradScaler("cuda", enabled=False)
 
         def run_with_z(z_in):
-            model = tiny_model(f"{PARENT_STEM}_no_align", full_depth=False, seed=5)
+            model = tiny_model(f"{parent}_no_align", full_depth=False, seed=5)
             model.train()
             torch.manual_seed(41)
             out = model(
@@ -162,18 +175,23 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
             self.assertGreater(blk.last_sigma_bins[2].sum().item(), 0.0)
 
     def test_mse_exact_formula_tau_invariance_detach_base_and_diagnostics_toggle(self):
+        for parent in PARENTS:
+            with self.subTest(parent=parent):
+                self._check_mse(parent)
+
+    def _check_mse(self, parent):
         x, t, y, z, noise, sigma = make_batch(seed=43)
         scaler = torch.amp.GradScaler("cuda", enabled=False)
 
         # 1. Exact formula against recorded float32 student/teacher cosines + tau invariance.
         def run_mse(tau, record_diagnostics=True, rc_lam=1.0, fm_scale=1.0):
             model = tiny_model(
-                f"{PARENT_STEM}_align_mse", full_depth=False, seed=9,
+                f"{parent}_align_mse", full_depth=False, seed=9,
                 clean_overrides={"align_temperature": tau},
                 moe_overrides={"routing_contrastive_lam": rc_lam},
             )
             for blk in model.moe_blocks():
-                blk.keep_cosines = True
+                blk.keep_cosines = record_diagnostics
             model.train()
             torch.manual_seed(53)
             out = model(
@@ -215,7 +233,11 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
             self.assertGreater(blk.corrector.token_proj.weight.grad.abs().max().item(), 0.0)
             self.assertEqual(blk.corrector.score_proj.weight.grad.abs().max().item(), 0.0)
             self.assertEqual(blk.corrector.condition_proj.weight.grad.abs().max().item(), 0.0)
-            self.assertEqual(blk.corrector.reference_sigma_proj.weight.grad.abs().max().item(), 0.0)
+            gap_grad = blk.corrector.reference_sigma_proj.weight.grad.abs().max().item()
+            if parent == DELTA_PARENT:
+                self.assertGreater(gap_grad, 0.0)
+            else:
+                self.assertEqual(gap_grad, 0.0)
 
     def test_hard_ce_exact_formula_and_diagnostics_toggle_combo_and_standalone(self):
         x, t, y, z, noise, sigma = make_batch(seed=61)
@@ -224,7 +246,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
         # Combo clean_route_corr_router with hard_ce under record_diagnostics=True vs False.
         def run_combo(record_diagnostics):
             model = tiny_model(
-                PARENT_STEM, full_depth=False, seed=13,
+                ONLY_PARENT, full_depth=False, seed=13,
                 clean_overrides={"align_loss_type": "hard_ce"},
             )
             for blk in model.moe_blocks():
@@ -254,7 +276,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
 
         # Standalone clean_route with hard_ce under record_diagnostics=False (exercises _record_teacher_only).
         merged = copy.deepcopy(cfg)
-        deep_update(merged, load_yaml(PARENT_STEM))
+        deep_update(merged, load_yaml(ONLY_PARENT))
         base_clean = {
             k: v for k, v in merged["DiT_B_config"]["clean_route_config"].items()
             if k not in ("align_detach_base", "align_detach_correction", "teacher_input")
@@ -287,13 +309,13 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
 
     def test_full_depth_ddp_grads_all_uncond_and_sampling(self):
         scaler = torch.amp.GradScaler("cuda", enabled=False)
-        for suf, _ in ARMS:
-            stem = f"{PARENT_STEM}_{suf}"
+        for parent, stem, _ in ARMS:
             for batch_name, labels in (("mixed", (0, 1000, 2, 3)), ("all_uncond", (1000, 1000))):
                 with self.subTest(stem=stem, batch=batch_name):
                     x, t, y, z, noise, sigma = make_batch(seed=79, labels=labels)
                     model = tiny_model(stem, full_depth=True, seed=7)
                     self.assertEqual(len(model.moe_blocks()), 6)
+                    self.assertEqual(model.reference_time_mode, "delta_sigma" if parent == DELTA_PARENT else "sigma_ref")
                     model.train()
                     torch.manual_seed(83)
                     out = model(
@@ -308,6 +330,10 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
                         if param.requires_grad:
                             self.assertIsNotNone(param.grad, f"missing grad for {name}")
                             self.assertTrue(torch.isfinite(param.grad).all(), f"non-finite grad for {name}")
+                    for idx, blk in enumerate(model.moe_blocks()):
+                        gap_grad = blk.corrector.reference_sigma_proj.weight.grad
+                        expect_gap_grad = parent == DELTA_PARENT and batch_name == "mixed"
+                        self.assertEqual(gap_grad.abs().max().item() > 0.0, expect_gap_grad, f"block {idx}")
 
             # 2-step CFG-fused sampling.
             with self.subTest(stem=stem, phase="sampling"):
@@ -328,16 +354,18 @@ class Batch20261221ManifestTests(unittest.TestCase):
     def test_yaml_exact_diffs_and_output_guard(self):
         self.assertIn(MODEL_NAME, train.model_dict)
         self.assertEqual(sample.model_dict[MODEL_NAME], train.model_dict[MODEL_NAME])
-        parent = load_yaml(PARENT_STEM)
-
-        for suf, clean_overrides in ARMS:
-            stem = f"{PARENT_STEM}_{suf}"
+        for parent, stem, clean_overrides in ARMS:
             cfg_path = ROOT / f"configs/004_ProMoE_{stem}.yaml"
             with self.subTest(stem=stem):
                 actual = load_yaml(stem)
-                expected = copy.deepcopy(parent)
+                expected = load_yaml(parent)
                 expected["DiT_B_config"]["clean_route_config"].update(clean_overrides)
                 self.assertEqual(actual, expected)
+                corr = actual["DiT_B_config"]["corr_router_config"]
+                if parent == DELTA_PARENT:
+                    self.assertEqual(corr["reference_time_mode"], "delta_sigma")
+                else:
+                    self.assertFalse(corr["use_reference_sigma_input"])
                 self.assertEqual(actual["model_name"], MODEL_NAME)
                 self.assertEqual(actual["latent_data_path"], EXPECTED_LATENT_PATH)
                 self.assertEqual(actual["gpu_ids"], [0, 1, 2, 3])
@@ -356,15 +384,16 @@ class Batch20261221ManifestTests(unittest.TestCase):
         lines = table.splitlines()
         self.assertEqual(lines[:2], ["| 实验描述 | git分支 | 启动命令 | 输出位置 |", "|---|---|---|---|"])
         rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), len(ARMS))
         self.assertTrue(all(len(row) == 4 for row in rows))
 
-        expected_stems = [f"{PARENT_STEM}_{suf}" for suf, _ in ARMS]
+        expected_stems = [stem for _, stem, _ in ARMS]
         self.assertEqual({p.stem for p in (ROOT / RUNS).glob("*.sh")}, set(expected_stems))
 
-        for row, stem in zip(rows, expected_stems):
+        for row, (parent, stem, _) in zip(rows, ARMS):
             with self.subTest(wrapper=stem):
                 wrapper_rel = RUNS / f"{stem}.sh"
+                sem_rel = f"scripts/corr_router/run_{stem}_train_sample_eval.sh"
                 output = f"outputs/{MODEL_NAME}/004_ProMoE_{stem}/"
                 self.assertEqual(row[1:], ["repa", f"bash {wrapper_rel}", output])
                 self.assertIn("4 卡", row[0])
@@ -372,18 +401,23 @@ class Batch20261221ManifestTests(unittest.TestCase):
                 self.assertTrue(os.access(wrapper_abs, os.X_OK))
                 subprocess.run(["bash", "-n", str(wrapper_abs)], check=True)
                 wrapper_txt = wrapper_abs.read_text()
-                self.assertIn("promoe_claim_gpus 4", wrapper_txt)
+                self.assertIn("Date group: 2026_12_21   GPUs needed: 4", wrapper_txt)
+                self.assertIn("promoe_claim_gpus 4", [line.strip() for line in wrapper_txt.splitlines()])
+                self.assertIn(f'exec bash "${{REPO_ROOT}}/{sem_rel}"', wrapper_txt)
 
                 describe = ROOT / RUNS / f"{stem}-describe.txt"
                 self.assertTrue(describe.is_file(), f"missing {describe}")
-                self.assertIn(output, describe.read_text())
+                desc_txt = describe.read_text()
+                self.assertIn(output, desc_txt)
+                self.assertIn(f"model_name: {MODEL_NAME}  |  config: configs/004_ProMoE_{stem}.yaml", desc_txt)
+                self.assertIn(f"Parent: {parent}（", desc_txt)
 
-                sem = ROOT / f"scripts/corr_router/run_{stem}_train_sample_eval.sh"
+                sem = ROOT / sem_rel
                 self.assertTrue(os.access(sem, os.X_OK))
                 subprocess.run(["bash", "-n", str(sem)], check=True)
                 sem_txt = sem.read_text()
-                self.assertIn("_reference_dropout_train_sample_eval.sh", sem_txt)
-                self.assertIn(f"configs/004_ProMoE_{stem}.yaml", sem_txt)
+                self.assertIn('source "${SCRIPT_DIR}/_reference_dropout_train_sample_eval.sh"', sem_txt)
+                self.assertIn(f'CONFIG="configs/004_ProMoE_{stem}.yaml"', sem_txt)
                 self.assertIn(f'LOG="${{REPO_ROOT}}/logs/log_{stem}_train_sample_eval.log"', sem_txt)
 
 

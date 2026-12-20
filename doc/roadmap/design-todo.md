@@ -1,15 +1,20 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
-## B 规模极简双输入纯矫正器与非 KL 对齐度量消融（2026-12-21）
+## B 规模极简矫正器的无对齐与 MSE 分数回归消融（2026-12-21）
 
-全面转向全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）后，对应论文手稿中“矫正器是唯一核心方法”及“显式目标增益不绑定特定对齐度量（across alignment metrics）”两项核心论点，在 `2026-12-19` B 规模极简双输入 `{e, h}` 基座（`ref_token_only`）上补齐 2 组 4 卡从零训练实验（共占 8 卡）：
+在 [12 月 19 日的两个 B 规模 KL 母版](../../scripts/_run_times/2026_12_19/commands.md)上各补两组实验，检验去掉显式对齐后矫正器能保留多少收益，以及用 MSE 替换 KL 后对齐收益能否保留。同一对齐设置下可进一步比较相对步距 Δσ 的贡献。[12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)优先安排带 Δσ 的两组。
 
-| 顺序 | 规模 | 配置后缀 | 相对 `2026-12-19` `B ..._ref_token_only` 改动 | 验证目标 |
-|---|---|---|---|---|
-| 1 | B | `_ref_token_only_no_align` | `clean_route_config.align_lam: 0.0` | 纯矫正器（Corr. Only）：无显式对齐梯度，仅靠去噪 FM 与学生对比损失训练矫正器，同时被动记录各噪声桶清洁教师诊断（Tab. 2/5） |
-| 2 | B | `_ref_token_only_align_mse` | `clean_route_config.align_loss_type: mse`、`align_lam: 0.005` | 对齐度量消融：用逐 token 原始路由余弦分数平方 L2 距离 `mean(sum_e ((sg(s)+δ) - s_clean)^2)` 替代 softmax KL，验证增益来自显式目标本身且不绑定 KL |
+| 顺序 | 配置后缀 | 矫正器输入 | 相对各自母版的 clean_route_config 改动 |
+|---|---|---|---|
+| 1 | `_ref_token_delta_sigma_no_align` | `{e, h, Δσ}` | `align_lam: 0.0` |
+| 2 | `_ref_token_delta_sigma_align_mse` | `{e, h, Δσ}` | `align_loss_type: mse`、`align_lam: 0.005` |
+| 3 | `_ref_token_only_no_align` | `{e, h}` | `align_lam: 0.0` |
+| 4 | `_ref_token_only_align_mse` | `{e, h}` | `align_loss_type: mse`、`align_lam: 0.005` |
 
-`models/models_ProMoE_TC_clean_route.py` 新增可选配置键 `clean_route_config.align_loss_type`（默认 `"kl"`，另支持 `"mse"` 与 `"hard_ce"`；`dual_teacher` 与 `projector` 仍仅允许 `"kl"`）。`"mse"` 直接对原始路由分数做逐 token 平方 L2 回归，脱离 softmax 与温度 `tau`；`align_lam: 0.005` 按 `KL (5e-4, tau=0.07)` 梯度范数标定。两组与 `2026-12-19` `B ..._ref_token_only` 参数形状和初始化逐 bit 一致，均 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4，遵循 B 规模 300K 双档严格门控（`< 30.86 / < 9.73`）后自身续训至 500K。发射表见 [12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)。
+- **纯矫正器对照**保留 Flow Matching 与学生路由对比损失。干净图教师仍提供各噪声桶的 KL 和路由一致率诊断（Tab. 2/5），显式对齐梯度为零。
+- **MSE 分数回归**按 token 计算原始路由分数的平方 L2 距离 `mean_tokens(sum_experts((sg(s) + δ - s_clean)^2))`，与 softmax 温度无关。两组沿用相同的权重 0.005，按 KL 母版（权重 5e-4，温度 0.07）做梯度范数标定。`align_detach_base: true` 使对齐梯度仅更新矫正器。`align_loss_type` 默认 `kl`，另支持 `mse` 与 `hard_ce`，`dual_teacher` 和 `projector` 仅支持 `kl`。
+
+四组均沿用全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）、`hidden_dim: 256` 和 `skip_intervals: [1, 4, 5, 10, 20, 50]`。前两组保留 `reference_time_mode: delta_sigma`，后两组关闭步距输入。每组 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 / 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。
 
 ## B/L 规模极简双输入矫正器与相对步距正余弦消融（2026-12-19）
 
