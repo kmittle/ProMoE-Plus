@@ -1,4 +1,4 @@
-"""CPU contracts for the 2026-12-21 B no-align and MSE arms with and without delta_sigma."""
+"""CPU contracts for the 2026-12-21 B {e, h, delta_sigma} MSE and no-align batch."""
 import copy
 import os
 from pathlib import Path
@@ -28,16 +28,15 @@ BASE_STEM = (
     "drop1p0_ref_vel_no_corr_s1_null_ref_token"
 )
 DELTA_PARENT = f"{BASE_STEM}_delta_sigma"
-ONLY_PARENT = f"{BASE_STEM}_only"
-PARENTS = (DELTA_PARENT, ONLY_PARENT)
+PARENTS = (DELTA_PARENT,)
 MODEL_NAME = "ProMoE_TC_B_clean_route_corr_router"
 EXPECTED_LATENT_PATH = "/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz"
 
 LOSS_VARIANTS = (
-    ("no_align", {"align_lam": 0.0}),
     ("align_mse", {"align_loss_type": "mse", "align_lam": 0.005}),
+    ("no_align", {"align_lam": 0.0}),
 )
-# Launch order in commands.md, with the two delta_sigma experiments first.
+# Launch order in commands.md: MSE metric ablation first, then Corr. Only no-align control.
 ARMS = tuple(
     (parent, f"{parent}_{suffix}", overrides)
     for parent in PARENTS
@@ -82,7 +81,7 @@ def make_batch(seed=11, labels=(0, 1000, 2, 3)):
 
 class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
     def test_align_loss_type_validation_and_subclass_guards(self):
-        base_clean = load_yaml(ONLY_PARENT)["DiT_B_config"]["clean_route_config"]
+        base_clean = load_yaml(DELTA_PARENT)["DiT_B_config"]["clean_route_config"]
         base_clean_only = {
             k: v for k, v in base_clean.items()
             if k not in ("align_detach_base", "align_detach_correction", "teacher_input")
@@ -99,7 +98,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
 
         # Subclasses with KL-specific overrides reject non-kl align_loss_type.
         merged = copy.deepcopy(cfg)
-        deep_update(merged, load_yaml(ONLY_PARENT))
+        deep_update(merged, load_yaml(DELTA_PARENT))
         moe = copy.deepcopy(merged["DiT_B_config"]["MoE_config"])
         moe.moe_intermediate_size = moe.shared_expert_intermediate_size = 32
         common = dict(h.MODEL_KWARGS)
@@ -246,7 +245,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
         # Combo clean_route_corr_router with hard_ce under record_diagnostics=True vs False.
         def run_combo(record_diagnostics):
             model = tiny_model(
-                ONLY_PARENT, full_depth=False, seed=13,
+                DELTA_PARENT, full_depth=False, seed=13,
                 clean_overrides={"align_loss_type": "hard_ce"},
             )
             for blk in model.moe_blocks():
@@ -276,7 +275,7 @@ class AlignLossTypeAndNoAlignModelTests(unittest.TestCase):
 
         # Standalone clean_route with hard_ce under record_diagnostics=False (exercises _record_teacher_only).
         merged = copy.deepcopy(cfg)
-        deep_update(merged, load_yaml(ONLY_PARENT))
+        deep_update(merged, load_yaml(DELTA_PARENT))
         base_clean = {
             k: v for k, v in merged["DiT_B_config"]["clean_route_config"].items()
             if k not in ("align_detach_base", "align_detach_correction", "teacher_input")
@@ -389,6 +388,10 @@ class Batch20261221ManifestTests(unittest.TestCase):
 
         expected_stems = [stem for _, stem, _ in ARMS]
         self.assertEqual({p.stem for p in (ROOT / RUNS).glob("*.sh")}, set(expected_stems))
+        self.assertEqual(
+            {p.name for p in (ROOT / RUNS).glob("*-describe.txt")},
+            {f"{stem}-describe.txt" for stem in expected_stems},
+        )
 
         for row, (parent, stem, _) in zip(rows, ARMS):
             with self.subTest(wrapper=stem):

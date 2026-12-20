@@ -1,4 +1,4 @@
-# B {e, h, delta_sigma} corrector with per-token squared L2 score regression at the ref_token_only MSE weight.
+# B {e, h, delta_sigma} corrector with per-token squared L2 score regression at KL-matched gradient scale (align_lam=0.005).
 # Removes raw score s and condition c=t+y from corrector inputs; delta_sigma skips backbone t_embedder MLP (dim=D).
 # Fresh 300K -> dual-CFG FID gate (<30.86 / <9.73) -> own-run 500K -> eval.
 model_name: ProMoE_TC_B_clean_route_corr_router

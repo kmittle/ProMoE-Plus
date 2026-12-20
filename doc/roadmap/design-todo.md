@@ -1,20 +1,18 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
-## B 规模极简矫正器的无对齐与 MSE 分数回归消融（2026-12-21）
+## B 规模极简三输入矫正器的 MSE 分数回归与无对齐消融（2026-12-21）
 
-在 [12 月 19 日的两个 B 规模 KL 母版](../../scripts/_run_times/2026_12_19/commands.md)上各补两组实验，检验去掉显式对齐后矫正器能保留多少收益，以及用 MSE 替换 KL 后对齐收益能否保留。同一对齐设置下可进一步比较相对步距 Δσ 的贡献。[12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)优先安排带 Δσ 的两组。
+在 [12 月 19 日 B 规模 `{e, h, Δσ}` KL 母版](../../scripts/_run_times/2026_12_19/commands.md)上补两组 4 卡实验（共 8 卡），检验用 MSE 替换 KL 后显式目标收益能否保留，以及去掉显式对齐后纯矫正器能保留多少收益。发射表见 [12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)。
 
-| 顺序 | 配置后缀 | 矫正器输入 | 相对各自母版的 clean_route_config 改动 |
+| 顺序 | 配置后缀 | 矫正器输入 | 相对母版的 clean_route_config 改动 |
 |---|---|---|---|
-| 1 | `_ref_token_delta_sigma_no_align` | `{e, h, Δσ}` | `align_lam: 0.0` |
-| 2 | `_ref_token_delta_sigma_align_mse` | `{e, h, Δσ}` | `align_loss_type: mse`、`align_lam: 0.005` |
-| 3 | `_ref_token_only_no_align` | `{e, h}` | `align_lam: 0.0` |
-| 4 | `_ref_token_only_align_mse` | `{e, h}` | `align_loss_type: mse`、`align_lam: 0.005` |
+| 1 | `_ref_token_delta_sigma_align_mse` | `{e, h, Δσ}` | `align_loss_type: mse`、`align_lam: 0.005` |
+| 2 | `_ref_token_delta_sigma_no_align` | `{e, h, Δσ}` | `align_lam: 0.0` |
 
+- **MSE 分数回归**按 token 计算原始路由分数的平方 L2 距离 `mean_tokens(sum_experts((sg(s) + δ - s_clean)^2))`，与 softmax 温度无关。权重 `0.005` 按 KL 母版（权重 `5e-4`，温度 `0.07`）做梯度范数标定。`align_detach_base: true` 使对齐梯度仅更新矫正器。`align_loss_type` 默认 `kl`，另支持 `mse` 与 `hard_ce`，`dual_teacher` 和 `projector` 仅支持 `kl`。
 - **纯矫正器对照**保留 Flow Matching 与学生路由对比损失。干净图教师仍提供各噪声桶的 KL 和路由一致率诊断（Tab. 2/5），显式对齐梯度为零。
-- **MSE 分数回归**按 token 计算原始路由分数的平方 L2 距离 `mean_tokens(sum_experts((sg(s) + δ - s_clean)^2))`，与 softmax 温度无关。两组沿用相同的权重 0.005，按 KL 母版（权重 5e-4，温度 0.07）做梯度范数标定。`align_detach_base: true` 使对齐梯度仅更新矫正器。`align_loss_type` 默认 `kl`，另支持 `mse` 与 `hard_ce`，`dual_teacher` 和 `projector` 仅支持 `kl`。
 
-四组均沿用全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）、`hidden_dim: 256` 和 `skip_intervals: [1, 4, 5, 10, 20, 50]`。前两组保留 `reference_time_mode: delta_sigma`，后两组关闭步距输入。每组 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 / 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。
+两组均沿用全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）、`reference_time_mode: delta_sigma`、`hidden_dim: 256` 和 `skip_intervals: [1, 4, 5, 10, 20, 50]`。每组 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 / 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。
 
 ## B/L 规模极简双输入矫正器与相对步距正余弦消融（2026-12-19）
 
