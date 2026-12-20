@@ -45,8 +45,13 @@ class DiT(CleanRouteDiT):
         if set(config) != {"hidden_dim"} or type(config["hidden_dim"]) is not int or config["hidden_dim"] < 1:
             raise ValueError("alignment_projector_config requires a positive integer hidden_dim")
         super().__init__(*args, **kwargs)
-        if self.teacher_sigma_ratio != 0 or any(b.contrastive_source != "student" for b in self.moe_blocks()):
-            raise ValueError("alignment projector requires teacher_sigma_ratio: 0 and student contrastive")
+        if self.teacher_sigma_ratio != 0 or any(
+            b.contrastive_source != "student" or b.align_loss_type != "kl"
+            for b in self.moe_blocks()
+        ):
+            raise ValueError(
+                "alignment projector requires teacher_sigma_ratio: 0, student contrastive, and align_loss_type='kl'"
+            )
         for index, block in enumerate(self.moe_blocks()):
             block.init_alignment_projector(config["hidden_dim"], seed=20261102 + index)
 

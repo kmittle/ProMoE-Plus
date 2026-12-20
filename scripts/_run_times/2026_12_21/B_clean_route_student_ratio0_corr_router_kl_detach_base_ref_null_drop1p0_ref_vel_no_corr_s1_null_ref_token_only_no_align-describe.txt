@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only_no_align
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only_no_align.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only（2026-12-19 极简双输入 KL 基座）。
+
+核心改动 / Core changes（相对直接对照，仅单变量关闭显式路由对齐损失）:
+1. 关闭显式对齐损失 / Pure Routing Corrector（`align_lam: 0.0`）。在极简双输入 `{e, h}` + 全空类速度正反推母线上，仅将 `clean_route_config.align_lam` 从 `0.0005` 设为 `0.0`，不注入任何显式路由对齐梯度，仅靠去噪 Flow Matching 损失与学生路由对比损失训练矫正器；同时保留无梯度干净图教师前向以被动记录各噪声桶（`s0`–`s4`）的路由一致率、KL 与切换率诊断，验证“矫正器本身是核心机制”。
+2. 保持极简双输入与全空类正反推不变 / Parent architecture unchanged。矫正器沿用极简双输入（`use_reference_embedding: true`、`use_token_input: true`，`use_score_input`/`use_condition_input`/`use_reference_sigma_input` 均为 `false`，隐藏维 256，输出层零初始化），全空类速度正反推（`previous_state_null_class: true`、`reference_dropout_mode: null_class`、`no_reference_prob: 1.0`）、既有 6 档反推步长（`skip_intervals: [1, 4, 5, 10, 20, 50]`）与辅助参考前向关闭矫正器（`reference_velocity_use_corrector: false`）。与 2026-12-19 直接对照参数形状及初始化逐 bit 一致。
+3. 四卡从零训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only_no_align/。

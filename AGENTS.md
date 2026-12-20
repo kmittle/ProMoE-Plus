@@ -673,14 +673,16 @@ When the user asks to push, treat that as permission to commit relevant current 
 - Training uses `gpu_ids` from YAML to set `CUDA_VISIBLE_DEVICES` when provided.
 - `total_train_batch_size` is global; `train.py` derives `train_batch_size = total_train_batch_size // world_size`. Changing a run from four to two GPUs therefore changes the per-GPU batch but not the configured global batch (verify divisibility before launching).
 - Sampling uses `sample_gpu_ids` only if provided; otherwise it uses all visible GPUs.
-- Clean-route KL scheduling uses optional `align_start_step` and `align_warmup_steps`
+- Clean-route scheduling applies to the selected `align_loss_type` (`kl` by default,
+  `mse` or `hard_ce`). Dual-teacher and projector models support only `kl`.
+  The optional `align_start_step` and `align_warmup_steps` settings live
   under `DiT_*_config.clean_route_config`, both nonnegative integers defaulting to
-  zero (the original fixed coefficient). Before the start the KL weight is zero;
-  with zero warmup it reaches `align_lam` at the start, otherwise it rises linearly
+  zero (the original fixed coefficient). Before the start the alignment weight is zero.
+  With zero warmup it reaches `align_lam` at the start, otherwise it rises linearly
   to `align_lam` at start + warmup. `train.py` supplies the absolute optimizer
   `training_step`, shared by gradient-accumulation micro-batches and restored on
   resume. Scheduled training requires that argument; eval ignores the schedule.
-  This changes only the KL weight, leaves FM/student contrastive active, and adds
+  This changes only the alignment weight, leaves FM/student contrastive active, and adds
   no checkpoint parameters or buffers. Teacher passes still run for diagnostics
   while the weight is zero; logs/TensorBoard include `clean_route_align_weight`.
   Both clean-route model classes support the fields. The 2026-10-30 standalone

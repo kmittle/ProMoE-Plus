@@ -9,13 +9,11 @@ blocks also carry the corr_router corrector (models_ProMoE_TC_corr_router.py):
   make the two sides agree trivially, and the routing-contrastive loss (zero
   below two non-empty clusters) could not stop that;
 * the student routes, weights its experts and groups its contrastive clusters
-  by the corrected scores ``s + delta``, and its alignment term uses
-  ``p = softmax((cos(h_S, P) + delta) / tau)``, so the KL trains the corrector
-  directly, for every expert by default. ``align_detach_correction: True``
-  stops only this local KL-to-correction gradient, while retaining the
-  corrected distribution and the differentiable FM routing path. Its symmetric
-  ablation ``align_detach_base: True`` uses stop_grad(s)+delta only in KL.
-  These two flags are mutually exclusive;
+  by the corrected scores ``s + delta``. The alignment loss uses these scores
+  for KL (default), squared L2 regression or hard-label cross-entropy.
+  For all three losses, ``align_detach_correction: True`` uses ``s + stop_grad(delta)``
+  and ``align_detach_base: True`` uses ``stop_grad(s) + delta`` for alignment only.
+  The flags are mutually exclusive and keep the FM routing path differentiable.
 * a training step runs the corr_router reference passes, then the teacher
   pass, then the student pass. When ``teacher_input: clean`` (the default),
   the clean teacher at ``t = 0`` has no dependency on the reference passes and
@@ -194,7 +192,7 @@ class DiT(CorrRouterDiT):
         if not isinstance(detach_base, bool):
             raise ValueError("clean_route_config.align_detach_base must be a boolean")
         if detach_base and detach_correction:
-            raise ValueError("cannot detach both base scores and correction from the KL")
+            raise ValueError("cannot detach both base scores and correction from the alignment loss")
         if not isinstance(teacher_input, str) or teacher_input not in ("clean", "estimated", "estimated_null"):
             raise ValueError("clean_route_config.teacher_input must be 'clean', 'estimated' or 'estimated_null'")
         settings = parse_clean_route_config(route_config)
@@ -221,6 +219,7 @@ class DiT(CorrRouterDiT):
             block.configure_clean_route(
                 settings["contrastive_source"], settings["align_lam"], settings["align_temperature"],
                 settings["align_block_reduction"], len(self.moe_blocks()),
+                align_loss_type=settings["align_loss_type"],
             )
         self.is_clean_route_model = True
 
@@ -251,7 +250,7 @@ class DiT(CorrRouterDiT):
             when ``corr_router_config.previous_state_mode`` is ``same_noise``.
         corr_reference_x0 / corr_reference_sigma: eval only, as in models_ProMoE_TC_corr_router.
         corr_skip_no_ref_corrector: eval only, use base routing when both reference inputs are absent.
-        training_step: absolute optimizer step for the optional clean-route KL schedule.
+        training_step: absolute optimizer step for the optional clean-route alignment schedule.
         record_diagnostics: when False during training, skip detached logging stats.
         """
         if not isinstance(corr_skip_no_ref_corrector, bool):

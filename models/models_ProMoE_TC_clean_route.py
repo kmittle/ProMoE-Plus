@@ -8,10 +8,14 @@ Every training step runs the network twice on the same batch:
    sample -- ratio 0 feeds the clean latents at t = 0;
 2. the normal student pass at the sampled ``sigma``.
 
-In every MoE block the student's routing distribution over the prototypes,
+By default, in every MoE block the student's routing distribution over the prototypes,
 ``p = softmax(cos(h_S, P) / tau)``, is pulled toward the teacher's
 ``q = softmax(cos(h_T, P) / tau)`` by ``align_lam * KL(q || p)`` (soft labels;
-``q`` is a fixed target).  ``P`` is the block's ``cluster_centers``: both passes
+``q`` is a fixed target).  With ``align_loss_type="mse"`` the loss instead averages
+the squared L2 distance between score vectors over tokens, without temperature
+scaling.  ``hard_ce`` uses the teacher's top-1 expert as the target for the
+temperature-scaled student scores.  Diagnostics still report KL in all modes.
+``P`` is the block's ``cluster_centers``: both passes
 use the same ``P`` and it is never detached, so it receives the alignment
 gradient through the student's cosines.  ``contrastive_source`` chooses the
 tokens of the conference routing-contrastive loss: ``student`` keeps it on the
@@ -25,7 +29,7 @@ prototype-routed token of the two passes is the same position of the same
 image.
 
 Evaluation and sampling (eval mode) run the conference forward unchanged.
-Optional ``align_start_step`` / ``align_warmup_steps`` schedule only the KL
+Optional ``align_start_step`` / ``align_warmup_steps`` schedule the selected alignment
 coefficient, using the absolute optimizer ``training_step`` supplied by train.py.
 Both default to zero (the original constant coefficient). Teacher diagnostics
 remain available while the coefficient is zero; FM and contrastive are unchanged.
@@ -69,9 +73,10 @@ CLEAN_ROUTE_CONFIG_KEYS = (
     "align_temperature",
 )
 CLEAN_ROUTE_SCHEDULE_KEYS = ("align_start_step", "align_warmup_steps")
-CLEAN_ROUTE_OPTIONAL_KEYS = ("align_block_reduction",)
+CLEAN_ROUTE_OPTIONAL_KEYS = ("align_block_reduction", "align_loss_type")
 CONTRASTIVE_SOURCES = ("student", "teacher")
 ALIGN_BLOCK_REDUCTIONS = ("sum", "mean")
+ALIGN_LOSS_TYPES = ("kl", "mse", "hard_ce")
 # The conference block sends the dropped class label to the unconditional expert.
 UNCOND_LABEL = 1000
 # Diagnostics bin the student's sigma into this many equal-width bins on [0, 1].
@@ -79,7 +84,7 @@ NUM_SIGMA_BINS = 5
 
 
 def parse_clean_route_config(clean_route_config):
-    """Validate clean-route settings, optional KL scheduling and reduction."""
+    """Validate the clean-route objective, schedule and block reduction."""
     if clean_route_config is None:
         raise ValueError(
             "ProMoE_TC_B_clean_route needs DiT_*_config.clean_route_config with keys "
@@ -112,6 +117,12 @@ def parse_clean_route_config(clean_route_config):
             "clean_route_config.align_block_reduction must be one of "
             f"{ALIGN_BLOCK_REDUCTIONS} and must be a string"
         )
+    align_loss_type = config.get("align_loss_type", "kl")
+    if not isinstance(align_loss_type, str) or align_loss_type not in ALIGN_LOSS_TYPES:
+        raise ValueError(
+            "clean_route_config.align_loss_type must be one of "
+            f"{ALIGN_LOSS_TYPES} and must be a string"
+        )
     schedule = {key: config.get(key, 0) for key in CLEAN_ROUTE_SCHEDULE_KEYS}
     for key, value in schedule.items():
         if type(value) is not int or value < 0:
@@ -122,12 +133,13 @@ def parse_clean_route_config(clean_route_config):
         "align_lam": align_lam,
         "align_temperature": align_temperature,
         "align_block_reduction": align_block_reduction,
+        "align_loss_type": align_loss_type,
         **schedule,
     }
 
 
 def clean_route_align_scale(training_step, start_step, warmup_steps):
-    """KL multiplier at an absolute optimizer step, with validated settings.
+    """Alignment multiplier at an absolute optimizer step, with validated settings.
 
     Before start_step it is zero. With no warmup it switches to one at
     start_step; otherwise it rises linearly from zero there to one at
@@ -173,6 +185,7 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
         self.align_temperature = 1.0
         self.align_block_reduction = "sum"
         self.align_block_count = 1
+        self.align_loss_type = "kl"
         # Analysis only: keep the float32 cosines of both passes.
         self.keep_cosines = False
         self._phase = None
@@ -184,7 +197,7 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
 
     def configure_clean_route(
         self, contrastive_source, align_lam, align_temperature,
-        align_block_reduction="sum", align_block_count=1,
+        align_block_reduction="sum", align_block_count=1, align_loss_type="kl",
     ):
         self.contrastive_source = contrastive_source
         self.align_lam = float(align_lam)
@@ -193,8 +206,11 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             raise ValueError(f"unknown clean_route block reduction {align_block_reduction!r}")
         if type(align_block_count) is not int or align_block_count < 1:
             raise ValueError("clean_route block count must be a positive integer")
+        if align_loss_type not in ALIGN_LOSS_TYPES:
+            raise ValueError(f"unknown clean_route align_loss_type {align_loss_type!r}")
         self.align_block_reduction = align_block_reduction
         self.align_block_count = align_block_count
+        self.align_loss_type = align_loss_type
 
     def set_phase(self, phase, sample_sigma=None, record_diagnostics=True):
         """Enter ``teacher``/``student``, or return to the conference block (``None``)."""
@@ -350,13 +366,18 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
 
     def _record_teacher(self, tokens, indices, cosines, seq_len):
         log_q = F.log_softmax(cosines / self.align_temperature, dim=1)
-        need_indices = self._record_diagnostics or self.contrastive_source == "teacher"
+        need_indices = (
+            self._record_diagnostics
+            or self.contrastive_source == "teacher"
+            or self.align_loss_type == "hard_ce"
+        )
+        need_cosines = self.keep_cosines or self.align_loss_type == "mse"
         self._teacher = {
             "log_q": log_q,
             "indices": indices if need_indices else None,
             # Only contrastive_source "teacher" needs the tokens themselves.
             "tokens": tokens if self.contrastive_source == "teacher" else None,
-            "cosines": cosines if self.keep_cosines else None,
+            "cosines": cosines if need_cosines else None,
         }
         if self._record_diagnostics:
             top1 = indices[:, 0]
@@ -372,7 +393,11 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
 
     def _record_teacher_only(self, hidden_states, labels):
         indices = None
-        if self._record_diagnostics or self.contrastive_source == "teacher":
+        if (
+            self._record_diagnostics
+            or self.contrastive_source == "teacher"
+            or self.align_loss_type == "hard_ce"
+        ):
             _, indices, _ = self.compute_router(hidden_states, labels)
         self._router_output = None
         batch_size, seq_len, _ = hidden_states.shape
@@ -421,10 +446,34 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
                 f"{tuple(cosines.shape)}; the passes are not aligned"
             )
 
-        log_p = F.log_softmax(cosines / self.align_temperature, dim=1)
-        kl_per_token = self._alignment_kl(log_p, teacher)
-        kl = kl_per_token.mean()
-        align_loss = align_weight * kl
+        if self.align_loss_type == "kl":
+            log_p = F.log_softmax(cosines / self.align_temperature, dim=1)
+            kl_per_token = self._alignment_kl(log_p, teacher)
+            kl = kl_per_token.mean()
+            align_obj = kl
+        elif self.align_loss_type == "mse":
+            teacher_cosines = teacher["cosines"]
+            if teacher_cosines is None or teacher_cosines.shape != cosines.shape:
+                raise RuntimeError("clean_route MSE alignment requires aligned teacher cosines")
+            align_obj = (cosines - teacher_cosines).square().sum(dim=1).mean()
+            if self._record_diagnostics:
+                with torch.no_grad():
+                    log_p = F.log_softmax(cosines.detach() / self.align_temperature, dim=1)
+                    kl_per_token = self._alignment_kl(log_p, teacher)
+                    kl = kl_per_token.mean()
+        elif self.align_loss_type == "hard_ce":
+            teacher_indices = teacher["indices"]
+            if teacher_indices is None or teacher_indices.shape[0] != cosines.shape[0]:
+                raise RuntimeError("clean_route hard_ce alignment requires aligned teacher indices")
+            log_p = F.log_softmax(cosines / self.align_temperature, dim=1)
+            align_obj = F.nll_loss(log_p, teacher_indices[:, 0])
+            if self._record_diagnostics:
+                with torch.no_grad():
+                    kl_per_token = self._alignment_kl(log_p.detach(), teacher)
+                    kl = kl_per_token.mean()
+        else:
+            raise RuntimeError(f"unknown clean_route align_loss_type {self.align_loss_type!r}")
+        align_loss = align_weight * align_obj
 
         if self.contrastive_source == "teacher":
             contrastive_loss = zero
@@ -645,6 +694,7 @@ class DiT(nn.Module):
             block.configure_clean_route(
                 settings["contrastive_source"], settings["align_lam"], settings["align_temperature"],
                 settings["align_block_reduction"], len(self.moe_blocks()),
+                align_loss_type=settings["align_loss_type"],
             )
         self.is_clean_route_model = True
 
@@ -801,7 +851,7 @@ class DiT(nn.Module):
         clean_route_z / clean_route_noise: (N, C, [1,] H, W) clean latents and the noise
             sample that built ``x``; clean_route_sigma: (N, ...) its noise level.
             Required in training, ignored in eval mode.
-        training_step: absolute optimizer step, required when a KL schedule is enabled.
+        training_step: absolute optimizer step, required when an alignment schedule is enabled.
         record_diagnostics: when False during training, skip detached logging stats.
         """
         if not isinstance(record_diagnostics, bool):

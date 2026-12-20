@@ -1,5 +1,16 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## B 规模极简双输入纯矫正器与非 KL 对齐度量消融（2026-12-21）
+
+全面转向全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）后，对应论文手稿中“矫正器是唯一核心方法”及“显式目标增益不绑定特定对齐度量（across alignment metrics）”两项核心论点，在 `2026-12-19` B 规模极简双输入 `{e, h}` 基座（`ref_token_only`）上补齐 2 组 4 卡从零训练实验（共占 8 卡）：
+
+| 顺序 | 规模 | 配置后缀 | 相对 `2026-12-19` `B ..._ref_token_only` 改动 | 验证目标 |
+|---|---|---|---|---|
+| 1 | B | `_ref_token_only_no_align` | `clean_route_config.align_lam: 0.0` | 纯矫正器（Corr. Only）：无显式对齐梯度，仅靠去噪 FM 与学生对比损失训练矫正器，同时被动记录各噪声桶清洁教师诊断（Tab. 2/5） |
+| 2 | B | `_ref_token_only_align_mse` | `clean_route_config.align_loss_type: mse`、`align_lam: 0.005` | 对齐度量消融：用逐 token 原始路由余弦分数平方 L2 距离 `mean(sum_e ((sg(s)+δ) - s_clean)^2)` 替代 softmax KL，验证增益来自显式目标本身且不绑定 KL |
+
+`models/models_ProMoE_TC_clean_route.py` 新增可选配置键 `clean_route_config.align_loss_type`（默认 `"kl"`，另支持 `"mse"` 与 `"hard_ce"`；`dual_teacher` 与 `projector` 仍仅允许 `"kl"`）。`"mse"` 直接对原始路由分数做逐 token 平方 L2 回归，脱离 softmax 与温度 `tau`；`align_lam: 0.005` 按 `KL (5e-4, tau=0.07)` 梯度范数标定。两组与 `2026-12-19` `B ..._ref_token_only` 参数形状和初始化逐 bit 一致，均 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4，遵循 B 规模 300K 双档严格门控（`< 30.86 / < 9.73`）后自身续训至 500K。发射表见 [12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)。
+
 ## B/L 规模极简双输入矫正器与相对步距正余弦消融（2026-12-19）
 
 12 月 17 日的消融④在①的基础上加入当前 token 表征 `h`，B 规模 300K 的两档 FID 均下降。两组都保留了当前条件 `c` 和参考时间 `r`。本批验证去掉这两路输入后能否保留收益，并对比加入相对步距 `Δσ` 的效果。

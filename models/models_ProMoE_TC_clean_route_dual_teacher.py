@@ -89,9 +89,12 @@ class DiT(CleanRouteDiT):
             raise ValueError("reference_config.skip_intervals must be distinct integers in [1, 1000)")
         super().__init__(*args, clean_route_config=route, **kwargs)
         if self.teacher_sigma_ratio != 0 or any(
-            b.contrastive_source != "student" or not b.use_uncond_expert for b in self.moe_blocks()
+            b.contrastive_source != "student" or not b.use_uncond_expert or b.align_loss_type != "kl"
+            for b in self.moe_blocks()
         ):
-            raise ValueError("dual teacher requires clean t=0 teachers, student contrastive and uncond expert")
+            raise ValueError(
+                "dual teacher requires clean t=0 teachers, student contrastive, uncond expert, and align_loss_type='kl'"
+            )
         self.skip_intervals = tuple(intervals)
         for block in self.moe_blocks():
             total = block.align_lam + float(estimated_lam)
