@@ -11,6 +11,3 @@
 | 可停止实验 | 当前进度 | 建议操作 | 可停止原因 |
 |---|---|---|---|
 | L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_no_ref_sigma | 300K 已完评（5.01 / 5.90），续训 500K 中（332K） | 立即停止（释放 4 卡） | 旧版过渡输入 {e, c}，300K 趋势已拿到，续训 500K 对论文主线无新增价值 |
-| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input | 训练中（237K / 500K） | 暂不停止，300K 双档评完即停（勿续 500K） | 旧版过渡输入 {e, h, c, σ_ref} 已接近 300K，先看 300K 趋势留底，不续训 500K |
-| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_no_ref_sigma_no_cond | 300K 训完，CFG 1.0 采样中（12.8K / 50K） | 暂不停止，300K 双档评完即停（勿续 500K） | 保留 300K 作为 L 规模仅参考图 {e} 输入消融起点，不续训 500K |
-| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_only | 训练中（204K / 500K） | 暂不停止，300K 双档评完即停（勿续 500K） | 保留 300K 与 delta_sigma 对比验证 Δσ 趋势，不续训 500K |

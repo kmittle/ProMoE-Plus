@@ -651,7 +651,7 @@ class NoInputDetachManifestTests(unittest.TestCase):
 
         stop_lines = blocks[1].splitlines()
         self.assertEqual(stop_lines[:2], ["| 可停止实验 | 当前进度 | 建议操作 | 可停止原因 |", "|---|---|---|---|"])
-        self.assertEqual(len(stop_lines[2:]), 4)
+        self.assertEqual(len(stop_lines[2:]), 1)
         for line in stop_lines[2:]:
             cells = [cell.strip() for cell in line.strip("|").split("|")]
             self.assertEqual(len(cells), 4)
