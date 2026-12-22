@@ -4,13 +4,6 @@ import os
 
 cfg = EasyDict(__name__='Config: MoE')
 
-# -------------------------------distributed training--------------------------
-pmi_world_size = int(os.getenv('WORLD_SIZE', 1))
-gpus_per_machine = torch.cuda.device_count()
-world_size = pmi_world_size * gpus_per_machine
-# -----------------------------------------------------------------------------
-
-
 # ---------------------------Dataset Parameter---------------------------------
 cfg.num_classes = 1000
 # Data path. Default is the shared dataset location that prepare_imagenet.py

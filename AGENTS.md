@@ -299,7 +299,7 @@ only as the model family requires. Do not add new split-purpose launchers.
 - Preserve `set -euo pipefail`, `SCRIPT_DIR` / `REPO_ROOT` discovery, inline
   Python YAML parsing, the parsed-field count check and the
   `find ... -name images | sort -V` evaluation traversal.
-- Validate that `PROMOE_GPU_IDS_OVERRIDE` contains distinct IDs matching the
+- On a single host validate that `PROMOE_GPU_IDS_OVERRIDE` contains distinct IDs matching the
   YAML GPU count. Write them into the temporary training YAML, use them for
   sampling and use the first for evaluation.
 - For each `step_list_for_sample` checkpoint, stop training for sampling and
@@ -324,6 +324,24 @@ only as the model family requires. Do not add new split-purpose launchers.
   `models/*.py` and `repa/*.py` hashes.
 
 ### Run-Time GPU Allocation
+
+#### XL on two four-GPU DLC nodes
+
+The two 2026-12-16 XL wrappers default to one eight-GPU host. Use `--peer ROLE`
+once or `--auto` on both hosts for 2×4. Manual launches require
+`PROMOE_NNODES=2 NODE_RANK=0|1 MASTER_ADDR=... MASTER_PORT=...` on each host.
+For a new two-host wrapper use `new_run.sh --nodes 2 --gpus 8` with the L/XL
+corr_router pipeline and specify the launch mode in the command table.
+
+In this mode every controller holds a separate Bash process that calls
+`promoe_claim_gpus 4` until the last local task exits. A manual override lists
+four local IDs. The temporary YAML keeps the eight global IDs. Only local
+`CUDA_VISIBLE_DEVICES` changes. Node 0 evaluates on its first claimed GPU and
+decides all resume and gate actions through the shared shell functions.
+Single-host and two-host XL share the same output lease outside the bucket.
+See [the runbook](doc/guides/ProMoE-REPA.md#xl-2x4) for NAS locks and recovery.
+
+#### Standard single-host wrappers
 
 - After creating a semantic script under `scripts/<family>/`, create its launch wrapper with `scripts/_run_times/new_run.sh --script scripts/<family>/run_<...>.sh --gpus N [--date YYYY_MM_DD] [--desc <name>] [--dry-run]`. Use `--dry-run` first, inspect the plan, then write. The allocator accepts any positive integer; experiment defaults are 4 GPUs, or 8 for XL.
 - `new_run.sh` writes placeholder YAML `gpu_ids: [0, ..., N-1]` to fix DDP world size, and creates `scripts/_run_times/<date>/<desc>.sh` with no slot prefix. `--date` only groups files; `--desc` defaults to the distinguishing semantic-script name. It refuses to overwrite an existing wrapper.

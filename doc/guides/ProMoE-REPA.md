@@ -70,7 +70,7 @@ bash scripts/_run_times/2026_12_09/<实验名>.sh
 
 3. **GPU 分配规则**：
    - 脚本内置 `scripts/_run_times/claim_gpus.sh`，自动挑选显存占用 `< 100 MiB` 且未被其它启动锁占用的空闲卡（4 卡机、8 卡机直接通用）。
-   - 手动指定卡（数量必须与 YAML 一致，例如 4 卡）：
+   - 单机手动指定卡（数量必须与 YAML 一致，例如 4 卡）：
      ```bash
      PROMOE_GPU_IDS_OVERRIDE="4,5,6,7" bash scripts/_run_times/2026_12_09/<实验名>.sh
      ```
@@ -80,6 +80,47 @@ bash scripts/_run_times/2026_12_09/<实验名>.sh
      ```
 
 ---
+
+<a id="xl-2x4"></a>
+### XL 双机 2×4
+
+2026-12-16 的两份 XL 入口继续支持无参单机 8 卡。双机使用同一仓库、数据、
+VAE、日志和输出桶的 NAS 挂载路径。两机都需要可用的项目解释器和 NCCL 互通。
+在仓库根目录设置以下变量，选择一种启动方式。
+
+```bash
+XL=scripts/_run_times/2026_12_16/XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null.sh
+```
+
+- 单端发起时在 Node 0 执行 `bash "$XL" --peer worker-1`。将角色名换成已配置免密 SSH 的目标。命令保持前台连接。
+- 双端配对时在两台节点各执行一次 `bash "$XL" --auto`。同一作业的两端须使用相同的 `PROMOE_JOB_SCOPE`（默认取 DLC 作业 ID），先取得发现锁的一端担任 Node 0。
+- 手工指定时在两端分别设置 `NODE_RANK=0`、`NODE_RANK=1` 并导出，再执行
+  `PROMOE_NNODES=2 MASTER_ADDR=<Node0可达IP> MASTER_PORT=29623 bash "$XL"`。
+
+自动模式可以用 `--master-addr` 指定 Node 0 的可达 IPv4 地址，或用 `--port P` 固定端口。
+`P` 用于 torchrun，`P+1` 用于控制和心跳，默认从 29623 开始。新建双机入口时，
+用 `scripts/_run_times/new_run.sh --script <语义脚本> --gpus 8 --nodes 2 --date <日期> --dry-run`
+预览，再去掉 `--dry-run` 生成。新入口必须明确指定启动方式。
+
+每台机器的常驻 Bash 子进程直接申请 4 张本机空卡，计算进程退出后才释放。
+手动覆盖时每端各提供 4 个本机 ID。`--peer` 不透传本机 GPU 编号。
+临时 YAML 保留全局 8 卡，batch 256，每卡 32。全局 rank 决定样本分片和 RNG。
+默认使用标准通信，按需显式设置 `PROMOE_DDP_COMM_HOOK=bf16`，跨拓扑不保证归约逐位相同。
+VAE 已存在时只读加载，缺失时由全局 rank 0 在 NAS 同级临时目录准备并原子发布。
+
+恢复用 `PROMOE_RESUME=1`，两种拓扑可接续同桶的标准 v2 八卡 checkpoint。
+Node 0 统一选择断点和阶段，检查 50,000 张有效索引后在本机第一张认领卡评估，
+并在进入 500K 阶段前复核 300K 指标。两份历史 XL 均无性能门槛。
+Node 1 管线日志以 `.node1.log` 结尾。异常时先看两端的日志和端口连通性。
+
+单机及双机 XL 共用 `scripts/_run_times/.experiment_locks/` 下的输出桶锁。
+自动发现使用同级 `.two_node_sessions/`。两处都用 flock 和独占创建的 `<stem>.lease.<代数>`。
+正常退出保留空锁文件和最新一代 `released` 记录，下一次可立即申请更高一代。
+崩溃后，只有心跳超过 60 秒且带租约 token 的 TCP 探活失败，其他节点才能接管。
+每份租约使用独立的动态 TCP 端口，请确保节点间可访问记录中 `probe` 指向的地址。
+双机配对成功后关闭 `P+1` 的监听，控制和心跳继续使用已建立的连接。
+不要手工删除运行中的锁。控制面断连会终止本地任务，计算进程组超时由
+`PROMOE_DIST_TIMEOUT_SEC` 设置，默认 18000 秒。
 
 ## 2. 续训（Resume）怎么做
 

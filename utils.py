@@ -23,9 +23,24 @@ def training_ddp_kwargs():
     return {"gradient_as_bucket_view": True, "bucket_cap_mb": bucket_cap_mb}
 
 
-def configure_training_threads(world_size):
+def register_ddp_comm_hook_if_requested(ddp_model):
+    hook = os.environ.get("PROMOE_DDP_COMM_HOOK", "").strip().lower() or "none"
+    if hook == "none":
+        return
+    if hook != "bf16":
+        raise ValueError("PROMOE_DDP_COMM_HOOK must be none or bf16")
+    dist = torch.distributed
+    if (dist.is_initialized() and dist.get_world_size() > 1
+            and isinstance(ddp_model, nn.parallel.DistributedDataParallel)
+            and next(ddp_model.parameters()).is_cuda):
+        from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import bf16_compress_hook
+        ddp_model.register_comm_hook(None, bf16_compress_hook)
+        logging.info("Using BF16 DDP gradient compression")
+
+
+def configure_training_threads(local_world_size):
     """Use a small per-rank intra-op pool unless the launcher selected one."""
-    threads = max(1, min(4, (os.cpu_count() or 1) // max(world_size, 1)))
+    threads = max(1, min(4, (os.cpu_count() or 1) // max(local_world_size, 1)))
     omp, mkl = os.environ.get("OMP_NUM_THREADS"), os.environ.get("MKL_NUM_THREADS")
     os.environ.setdefault("OMP_NUM_THREADS", mkl if mkl is not None else str(threads))
     os.environ.setdefault("MKL_NUM_THREADS", omp if omp is not None else str(threads))

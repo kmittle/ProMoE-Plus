@@ -10,7 +10,7 @@ import torch.cuda.amp as amp
 import torch.optim as optim
 import numpy as np
 import logging
-import datetime
+import tempfile
 import copy
 import torch.nn as nn
 from torch.utils.data import BatchSampler, Dataset, DataLoader, DistributedSampler
@@ -39,6 +39,7 @@ import socket
 import time
 import threading
 import weakref
+from functools import partial
 from pathlib import Path
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.tensorboard.writer import FileWriter
@@ -47,7 +48,11 @@ from tensorboard.summary.writer.event_file_writer import EventFileWriter, _Async
 from tensorboard.summary.writer.record_writer import RecordWriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from torch.nn.parallel import DistributedDataParallel
-from utils import deep_update, find_free_port, load_vae, training_ddp_kwargs
+from utils import deep_update, load_vae, training_ddp_kwargs, register_ddp_comm_hook_if_requested
+from distributed_runtime import (
+    collective_guard, init_distributed_process_group, prepare_vae_cache, require_agreement,
+    resolve_distributed_launch, wait_readable, worker_runtime,
+)
 from utils import configure_training_threads, init_training_loader_worker, sample_preencoded_latents, training_loss_scalars
 from torch.nn.utils import clip_grad_norm_
 from research_on_expert_learning_signal_balance.git_provenance import (
@@ -500,7 +505,11 @@ def _hash_dataset_record(digest, *values):
         digest.update(encoded)
 
 
-def _dataset_sampler_identity(dataset):
+def _builtin_dataset(dataset):
+    return type(dataset) in (LatentFolder, CustomImageFolder, SeededImageFolder)
+
+
+def _dataset_sampler_identity(dataset, *, dataset_type_override=None, resolve_paths=False):
     """Fingerprint the ordered samples and labels that drive sampler indices."""
 
     if hasattr(dataset, 'latent_paths') and hasattr(dataset, 'class_to_idx'):
@@ -531,7 +540,9 @@ def _dataset_sampler_identity(dataset):
 
     normalized_root = os.path.normpath(root) if root is not None else None
     digest = hashlib.sha256()
-    dataset_type = f"{type(dataset).__module__}.{type(dataset).__qualname__}"
+    # Keep the historical multiprocess checkpoint format for both launchers.
+    module = "__mp_main__" if _builtin_dataset(dataset) else type(dataset).__module__
+    dataset_type = dataset_type_override or f"{module}.{type(dataset).__qualname__}"
     _hash_dataset_record(
         digest,
         DATASET_IDENTITY_VERSION,
@@ -540,6 +551,9 @@ def _dataset_sampler_identity(dataset):
     )
     sample_count = 0
     for path, label in samples:
+        if resolve_paths:
+            # Historical v2 cache hits resolved the samples but kept the configured root.
+            path = str(Path(path).resolve())
         normalized_path = os.path.normpath(path)
         if normalized_root is not None:
             normalized_path = os.path.relpath(normalized_path, normalized_root)
@@ -590,7 +604,7 @@ def _build_sampler_contract(
     }
 
 
-def _validate_sampler_contract(saved_contract, current_contract):
+def _validate_sampler_contract(saved_contract, current_contract, *, dataset=None):
     if not isinstance(saved_contract, dict):
         raise ValueError("Checkpoint sampler contract is missing or invalid")
     if not isinstance(current_contract, dict):
@@ -600,6 +614,21 @@ def _validate_sampler_contract(saved_contract, current_contract):
     if current_contract.get('version') != SAMPLER_CONTRACT_VERSION:
         raise ValueError("Current sampler contract version is incompatible")
     if saved_contract != current_contract:
+        saved_dataset = saved_contract.get('dataset')
+        if (_builtin_dataset(dataset) and isinstance(saved_dataset, dict)
+                and {**saved_contract, "dataset": current_contract.get("dataset")} == current_contract):
+            aliases = {f"{module}.{type(dataset).__qualname__}"
+                       for module in ("__mp_main__", "__main__", "train")}
+            saved_type = saved_dataset.get("type")
+            if isinstance(saved_type, str) and saved_type in aliases:
+                if (saved_type != current_contract["dataset"]["type"]
+                        and saved_dataset == _dataset_sampler_identity(dataset, dataset_type_override=saved_type)):
+                    return
+                if (isinstance(dataset, LatentFolder)
+                        and Path(dataset.latent_dir).resolve() != Path(os.path.normpath(dataset.latent_dir))
+                        and saved_dataset == _dataset_sampler_identity(
+                            dataset, dataset_type_override=saved_type, resolve_paths=True)):
+                    return
         changed_fields = sorted(
             key
             for key in set(saved_contract) | set(current_contract)
@@ -670,6 +699,20 @@ class ResumableBatchSampler:
     def __len__(self):
         return self.full_length - self.start_batch
 
+
+def _publish_paths(cache_file, paths):
+    directory = osp.dirname(cache_file) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=directory, prefix=osp.basename(cache_file) + ".",
+                                      suffix=".part", mode="w", delete=False)
+    try:
+        with tmp:
+            tmp.write('\n'.join(paths))
+        os.replace(tmp.name, cache_file)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 class CustomImageFolder(Dataset):
     def __init__(self, root_dir, cfg=None):
         self.root_dir = root_dir
@@ -686,11 +729,8 @@ class CustomImageFolder(Dataset):
             logging.info(f"****************Loaded image paths from cache: {self.CACHE_FILE}")
             return image_paths
 
-        image_paths = self._get_image_paths(self.root_dir)
-        os.makedirs(osp.dirname(self.CACHE_FILE), exist_ok=True)
-        # Save to cache for future use
-        with open(self.CACHE_FILE, 'w') as f:
-            f.write('\n'.join(image_paths))
+        image_paths = sorted(self._get_image_paths(self.root_dir))
+        _publish_paths(self.CACHE_FILE, image_paths)
         
         logging.info(f"****************Generated cache for image paths: {self.CACHE_FILE}")
         return image_paths
@@ -827,13 +867,13 @@ class LatentFolder(Dataset):
             # dataset (or to a missing file).
             root = Path(self.latent_dir).resolve()
             cache_valid = bool(latent_paths)
-            resolved_paths = []
+            canonical_paths = []
             resolved_stats = []
             seen_paths = set()
             for cached_path in latent_paths:
                 try:
                     resolved = Path(cached_path).resolve()
-                    resolved.relative_to(root)
+                    rel = resolved.relative_to(root)
                     st = resolved.stat()
                 except (OSError, ValueError):
                     cache_valid = False
@@ -846,25 +886,19 @@ class LatentFolder(Dataset):
                     cache_valid = False
                     break
                 seen_paths.add(resolved)
-                resolved_paths.append(str(resolved))
+                # Preserve the root spelling used by scandir and the sampler digest.
+                canonical_paths.append(os.path.join(self.latent_dir, str(rel)))
                 resolved_stats.append((int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)))
-            if cache_valid and resolved_paths == sorted(resolved_paths):
+            if cache_valid and canonical_paths == sorted(canonical_paths):
                 self._latent_file_stats = resolved_stats
                 logging.info(f"****************Loaded latent paths from cache: {self.CACHE_FILE}")
-                return resolved_paths
+                return canonical_paths
             logging.info(
                 f"****************Stale or invalid latent cache for {self.latent_dir}; regenerating"
             )
 
         latent_paths = self._get_latent_paths(self.latent_dir)
-        os.makedirs(osp.dirname(self.CACHE_FILE), exist_ok=True)
-        # Atomic write via a unique temp: DDP ranks may regenerate this concurrently (if prepare
-        # didn't pre-build it). The list is sorted -> identical across ranks, so whichever
-        # os.replace wins yields a complete, correct file and readers never see a partial cache.
-        tmp = f"{self.CACHE_FILE}.{os.getpid()}.part"
-        with open(tmp, 'w') as f:
-            f.write('\n'.join(latent_paths))
-        os.replace(tmp, self.CACHE_FILE)
+        _publish_paths(self.CACHE_FILE, latent_paths)
         logging.info(f"****************Generated cache for latent paths: {self.CACHE_FILE}")
         return latent_paths
 
@@ -916,7 +950,7 @@ class SeededImageFolder(ImageFolder):
         if augmentation_seed is None:
             return super().__getitem__(sample_index)
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(augmentation_seed)
+            torch.default_generator.manual_seed(augmentation_seed)
             return super().__getitem__(sample_index)
 
 
@@ -2424,6 +2458,8 @@ def _resume_state_from_checkpoint(
     sampler_contract=None,
     run_id=None,
     training_provenance=None,
+    *,
+    dataset=None,
 ):
     checkpoint_step = checkpoint.get('step')
     if (
@@ -2515,6 +2551,7 @@ def _resume_state_from_checkpoint(
         _validate_sampler_contract(
             trainer_state.get('sampler_contract'),
             sampler_contract,
+            dataset=dataset,
         )
     if trainer_state.get('world_size') != world_size:
         raise ValueError(
@@ -2940,6 +2977,7 @@ def load_latest_checkpoint(
     sampler_contract=None,
     run_id=None,
     training_provenance=None,
+    dataset=None,
 ):
     if resume_checkpoint_step is not None:
         checkpoint_path = os.path.join(checkpoint_dir, f'ckpt_step_{resume_checkpoint_step}.pth')
@@ -2981,7 +3019,10 @@ def load_latest_checkpoint(
                 sampler_contract,
                 run_id,
                 training_provenance,
+                dataset=dataset,
             )
+            if resume_checkpoint_step is not None and resume_state['next_step'] != int(resume_checkpoint_step) + 1:
+                raise ValueError("Checkpoint contents disagree with requested resume_checkpoint_step")
             model_state = checkpoint.get('model_state_dict')
             ema_state = checkpoint.get('ema_model_state_dict')
             optimizer_state = checkpoint.get('optimizer_state_dict')
@@ -3176,9 +3217,6 @@ def save_checkpoint(
         raise RuntimeError("Checkpoint persistence failed; " + save_errors[0])
 
 
-def center_crop_lambda(pil_image):
-    return center_crop_arr(pil_image, cfg.image_size)
-
 def center_crop_arr(pil_image, image_size):
     """
     Center cropping implementation from ADM.
@@ -3198,6 +3236,16 @@ def center_crop_arr(pil_image, image_size):
     crop_y = (arr.shape[0] - image_size) // 2
     crop_x = (arr.shape[1] - image_size) // 2
     return Image.fromarray(arr[crop_y: crop_y + image_size, crop_x: crop_x + image_size])
+
+
+def _training_image_transform(cfg):
+    # Spawned loader workers import the default cfg, so bind the actual size here.
+    return transforms.Compose([
+        partial(center_crop_arr, image_size=cfg.image_size),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
+    ])
 
 
 def get_sigmas_timesteps(u, shift, num_train_timesteps, n_dim=4, dtype=torch.float32):
@@ -3233,45 +3281,52 @@ def main(**kwargs):
         )
     deep_update(cfg, kwargs)
     
-    if 'gpu_ids' in kwargs and kwargs['gpu_ids'] is not None:
-        gpu_ids = ','.join(map(str, kwargs['gpu_ids']))
-        os.environ['CUDA_VISIBLE_DEVICES'] = gpu_ids
-        print(f"Set CUDA_VISIBLE_DEVICES to {gpu_ids}")
-    
-    if 'MASTER_ADDR' not in os.environ:
-        os.environ['MASTER_ADDR']='localhost'
-        os.environ['MASTER_PORT']= find_free_port()
-
-    cfg.pmi_rank = int(os.getenv('RANK', 0))
-    cfg.pmi_world_size = int(os.getenv('WORLD_SIZE', 1))
-    print(f"WORLD_SIZE: {cfg.pmi_world_size}")
-
-    if 'gpu_ids' in kwargs and kwargs['gpu_ids'] is not None:
-        cfg.gpus_per_machine = len(kwargs['gpu_ids'])
+    ids = kwargs.get('gpu_ids')
+    runtime = resolve_distributed_launch(ids, expected_world_size=len(ids) if ids is not None else None)
+    cfg.runtime = runtime
+    cfg.world_size = runtime.world_size
+    if runtime.is_worker or runtime.world_size == 1:
+        worker(runtime.local_rank, cfg)
     else:
-        cfg.gpus_per_machine = torch.cuda.device_count()
-    cfg.world_size = cfg.pmi_world_size * cfg.gpus_per_machine
-    if cfg.world_size == 1:
-        worker(0, cfg)
-    else:
-        mp.spawn(worker, nprocs=cfg.gpus_per_machine, args=(cfg, ))
+        mp.spawn(worker, nprocs=runtime.local_world_size, args=(cfg,))
     return cfg
 
 
-def worker(gpu, cfg):
-    configure_training_threads(cfg.world_size)
-    cfg.gpu = gpu
-    cfg.rank = cfg.pmi_rank * cfg.gpus_per_machine + gpu
-    print(f"Rank {cfg.rank} is working on GPU {gpu}")
+def _training_dataloader_kwargs(cfg, runtime):
+    options = dict(num_workers=cfg.img_num_workers, worker_init_fn=init_training_loader_worker,
+                   pin_memory=True)
+    if cfg.img_num_workers > 0:
+        options.update(persistent_workers=True, prefetch_factor=cfg.prefetch_factor)
+        if runtime.launcher == "torchrun":
+            options["multiprocessing_context"] = "spawn"
+    return options
 
-    # init distributed processes
-    torch.cuda.set_device(gpu)
-    dist.init_process_group(
-        backend='nccl',
-        rank=cfg.rank,
-        world_size=cfg.world_size,
-        timeout=datetime.timedelta(hours=5)
-    )
+
+def _training_seed(global_seed, world_size, rank):
+    return global_seed * world_size + rank
+
+
+def _per_rank_batch_size(total, world_size):
+    if total <= 0 or total % world_size:
+        raise ValueError("total_train_batch_size must be positive and divisible by world_size")
+    return total // world_size
+
+
+def _verify_training_state(run_id, state, global_seed, world_size, contract):
+    hook = os.getenv("PROMOE_DDP_COMM_HOOK", "").strip().lower() or "none"
+    require_agreement("Training progress", (
+        run_id, state['next_step'], state['sampler_epoch'], state['sampler_batch_offset'],
+        global_seed, world_size, _json_sha256(contract), hook,
+    ))
+
+
+def worker(gpu, cfg):
+    runtime = worker_runtime(cfg, gpu)
+    configure_training_threads(runtime.local_world_size)
+    cfg.total_train_batch_size = getattr(cfg, 'total_train_batch_size', 256)
+    cfg.train_batch_size = _per_rank_batch_size(cfg.total_train_batch_size, cfg.world_size)
+    print(f"Rank {cfg.rank} is working on GPU {gpu}")
+    init_distributed_process_group(runtime)
 
     cfg.output_dir = osp.join(cfg.output_dir, cfg.model_name, cfg.custom_cfg_name)
     run_id, run_id_explicit = _broadcast_run_id()
@@ -3301,7 +3356,7 @@ def worker(gpu, cfg):
     global_seed = int(getattr(cfg, 'global_seed', 0))
     if global_seed < 0:
         raise ValueError("global_seed must be non-negative")
-    cfg.seed = global_seed * cfg.world_size + cfg.rank
+    cfg.seed = _training_seed(global_seed, cfg.world_size, cfg.rank)
     _seed_training_rng(cfg.seed)
     logging.info(
         f"Training RNG seed: {cfg.seed} "
@@ -3380,16 +3435,8 @@ def worker(gpu, cfg):
         else:
             img_dataset = CustomImageFolder(data_path, cfg=cfg)
     else:
-        transform = transforms.Compose([
-            transforms.Lambda(center_crop_lambda),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)
-        ])
-        img_dataset = SeededImageFolder(data_path, transform=transform)
+        img_dataset = SeededImageFolder(data_path, transform=_training_image_transform(cfg))
 
-    cfg.total_train_batch_size = getattr(cfg, 'total_train_batch_size', 256)
-    cfg.train_batch_size = cfg.total_train_batch_size // cfg.world_size
     use_structured = bool(getattr(cfg, 'structured_batch_sampling', False))
     if use_structured:
         from utils import StructuredDistributedBatchSampler
@@ -3423,12 +3470,8 @@ def worker(gpu, cfg):
         image_dataloader = DataLoader(
             img_dataset,
             batch_sampler=resumable_batch_sampler,
-            num_workers=cfg.img_num_workers,
-            worker_init_fn=init_training_loader_worker,
-            pin_memory=True,
-            prefetch_factor=cfg.prefetch_factor,
-            persistent_workers=True,
             generator=loader_generator,
+            **_training_dataloader_kwargs(cfg, runtime),
         )
     else:
         distributed_sampler = DistributedSampler(
@@ -3458,12 +3501,8 @@ def worker(gpu, cfg):
         image_dataloader = DataLoader(
             img_dataset,
             batch_sampler=resumable_batch_sampler,
-            num_workers=cfg.img_num_workers,
-            worker_init_fn=init_training_loader_worker,
-            pin_memory=True,
-            prefetch_factor=cfg.prefetch_factor,
-            persistent_workers=True,
             generator=loader_generator,
+            **_training_dataloader_kwargs(cfg, runtime),
         )
     batches_per_epoch = resumable_batch_sampler.full_length
 
@@ -3477,10 +3516,7 @@ def worker(gpu, cfg):
     logging.info('Initializing VAE')
     vae_path = getattr(cfg, 'vae_path', None)
     if not cfg.use_pre_latents:
-        if cfg.rank == 0:
-            load_vae(cfg.sd_vae_ft_mse_vae_path, vae_path=vae_path)
-        dist.barrier()
-        vae = load_vae(cfg.sd_vae_ft_mse_vae_path, vae_path=vae_path)
+        vae = prepare_vae_cache(cfg.sd_vae_ft_mse_vae_path, vae_path, runtime, load_vae)
         vae = vae.eval().to(gpu)
 
         for param in vae.parameters():
@@ -3541,29 +3577,33 @@ def worker(gpu, cfg):
         log_invocation_marker(fresh_invocation)
     if cfg.resume_checkpoint:
         cfg.resume_checkpoint_step = getattr(cfg, 'resume_checkpoint_step', None)
-        resume_state = load_latest_checkpoint(
-            model,
-            model_ema,
-            optimizer,
-            os.path.join(cfg.checkpoint_dir),
-            cfg.resume_checkpoint_step,
-            rank=cfg.rank,
-            world_size=cfg.world_size,
-            grad_mix=cfg.grad_mix,
-            batches_per_epoch=batches_per_epoch,
-            fallback_seed=(
-                cfg.seed + (int(cfg.resume_checkpoint_step or 0) + 1) * 1000003
-            ),
-            global_seed=global_seed,
-            sampler_contract=sampler_contract,
-            # An explicitly supplied ID is a hard identity boundary.  For
-            # ordinary restarts, accept the checkpoint's ID and adopt it
-            # below so train.py remains restartable without launcher state.
-            run_id=run_id if run_id_explicit else None,
-            training_provenance=(
-                training_provenance if provenance_strict else None
-            ),
-        )
+        with collective_guard("Checkpoint resume"):
+            if runtime.num_nodes > 1 and cfg.resume_checkpoint_step is not None:
+                wait_readable(osp.join(cfg.checkpoint_dir, f"ckpt_step_{cfg.resume_checkpoint_step}.pth"))
+            resume_state = load_latest_checkpoint(
+                model,
+                model_ema,
+                optimizer,
+                os.path.join(cfg.checkpoint_dir),
+                cfg.resume_checkpoint_step,
+                rank=cfg.rank,
+                world_size=cfg.world_size,
+                grad_mix=cfg.grad_mix,
+                batches_per_epoch=batches_per_epoch,
+                fallback_seed=(
+                    cfg.seed + (int(cfg.resume_checkpoint_step or 0) + 1) * 1000003
+                ),
+                global_seed=global_seed,
+                sampler_contract=sampler_contract,
+                dataset=img_dataset,
+                # An explicitly supplied ID is a hard identity boundary.  For
+                # ordinary restarts, accept the checkpoint's ID and adopt it
+                # below so train.py remains restartable without launcher state.
+                run_id=run_id if run_id_explicit else None,
+                training_provenance=(
+                    training_provenance if provenance_strict else None
+                ),
+            )
         checkpoint_run_id = resume_state.get('checkpoint_run_id')
         if not run_id_explicit and checkpoint_run_id is not None:
             run_id = checkpoint_run_id
@@ -3585,6 +3625,7 @@ def worker(gpu, cfg):
         if cfg.rank == 0 and not fresh_invocation:
             log_invocation_marker(fresh_invocation)
 
+    _verify_training_state(run_id, resume_state, global_seed, cfg.world_size, sampler_contract)
     step = resume_state['next_step']
     epoch = resume_state['sampler_epoch']
     data_batches_seen = resume_state['data_batches_seen']
@@ -3653,6 +3694,7 @@ def worker(gpu, cfg):
     )
 
     model = DistributedDataParallel(model, device_ids=[gpu], **training_ddp_kwargs())
+    register_ddp_comm_hook_if_requested(model)
 
     # Restore only after every restart-only initialization. DataLoader has its
     # own generator, while sample augmentations derive from sampler positions.

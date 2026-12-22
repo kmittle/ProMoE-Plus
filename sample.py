@@ -1,13 +1,14 @@
 import os
 import os.path as osp
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
 import torch.cuda.amp as amp
 import numpy as np
 import logging
-import datetime
+import tempfile
+from collections import deque
 from PIL import Image
 from config import cfg
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
@@ -23,6 +24,10 @@ from models.models_ProMoE_TC_corr_router import CURRENT_REFERENCE_MODES
 from models.models_ProMoE_TC_corr_router import sampling_reference as corr_router_sampling_reference
 from models.moe_grouped_gemm import grouped_moe_nograd_weight_cache
 from sample_expert_load import SampleExpertLoad
+from distributed_runtime import (
+    collective_guard, init_distributed_process_group, prepare_vae_cache, require_agreement,
+    resolve_distributed_launch, wait_readable, worker_runtime,
+)
 import glob
 from torch.nn.parallel import DistributedDataParallel
 from tqdm import tqdm
@@ -32,7 +37,6 @@ from concurrent.futures import ThreadPoolExecutor
 from utils import (
     InceptionV3,
     deep_update,
-    find_free_port,
     load_vae,
     str_to_float_list,
     str_to_int_list,
@@ -172,8 +176,8 @@ def load_checkpoints_every_val_step(checkpoint_dir, sample_every_step):
     return sorted_checkpoints, sorted_steps
 
 
-def resolve_sampling_checkpoints(cfg):
-    """Allow inference ablations to read old weights into a separate output bucket."""
+def _validate_sampling_output(cfg):
+    """Reject overlapping buckets before logging or creating directories."""
     source = getattr(cfg, 'sample_checkpoint_dir', None)
     separate_output = getattr(cfg, 'corr_reference_separate_output', False)
     if not isinstance(separate_output, bool):
@@ -186,6 +190,12 @@ def resolve_sampling_checkpoints(cfg):
         common = osp.commonpath([training_output, sampling_output])
         if common in (training_output, sampling_output):
             raise ValueError('corr_reference_separate_output requires a separate experiment output directory')
+    return source
+
+
+def resolve_sampling_checkpoints(cfg):
+    """Allow inference ablations to read old weights into a separate output bucket."""
+    source = _validate_sampling_output(cfg)
     checkpoint_dir = source or osp.join(cfg.output_dir, 'checkpoints')
     steps = getattr(cfg, 'step_list_for_sample', None)
     if source:
@@ -384,35 +394,79 @@ def main(**kwargs):
         if corr_config.get('reference_mode', 'previous') != 'previous':
             raise ValueError("corr_skip_first_step_corrector requires reference_mode='previous'")
 
-    if 'sample_gpu_ids' in kwargs and kwargs['sample_gpu_ids'] is not None:
-        sample_gpu_ids = ','.join(map(str, kwargs['sample_gpu_ids']))
-        os.environ['CUDA_VISIBLE_DEVICES'] = sample_gpu_ids
-        print(f"Set CUDA_VISIBLE_DEVICES to {sample_gpu_ids}")
-
-    os.environ['MASTER_ADDR']='localhost'
-    os.environ['MASTER_PORT']= find_free_port()
-
     cfg.output_dir = osp.join(cfg.output_dir, cfg.model_name, cfg.custom_cfg_name)
 
     reference_velocity = getattr(cfg, 'corr_reference_velocity', 'conditional')
     if reference_velocity not in ('conditional', 'cfg'):
         raise ValueError('corr_reference_velocity must be conditional or cfg')
-    cfg.checkpoint_dir, cfg.val_loss_model, cfg.val_loss_model_steps = resolve_sampling_checkpoints(cfg)
-
-    cfg.pmi_rank = int(os.getenv('RANK', 0))
-    cfg.pmi_world_size = 1
-
-    if 'sample_gpu_ids' in kwargs and kwargs['sample_gpu_ids'] is not None:
-        cfg.gpus_per_machine = len(kwargs['sample_gpu_ids'])
+    _validate_sampling_output(cfg)
+    runtime = resolve_distributed_launch(kwargs.get("sample_gpu_ids"))
+    cfg.runtime = runtime
+    cfg.world_size = runtime.world_size
+    if runtime.is_worker or runtime.world_size == 1:
+        worker(runtime.local_rank, cfg)
     else:
-        cfg.gpus_per_machine = torch.cuda.device_count()
-    cfg.world_size = cfg.pmi_world_size * cfg.gpus_per_machine
-    print(f'cfg.world_size: {cfg.world_size}')
-    if cfg.world_size == 1:
-        worker(0, cfg)
-    else:
-        mp.spawn(worker, nprocs=cfg.gpus_per_machine, args=(cfg, ))
+        mp.spawn(worker, nprocs=runtime.local_world_size, args=(cfg,))
     return cfg
+
+
+def _sampling_checkpoints(cfg, runtime, *, timeout=60):
+    result = [None, None]
+    if runtime.global_rank == 0:
+        try:
+            requested = getattr(cfg, "step_list_for_sample", None)
+            if runtime.num_nodes > 1 and requested and not getattr(cfg, "sample_checkpoint_dir", None):
+                directory = osp.join(cfg.output_dir, "checkpoints")
+                steps = sorted(set(requested))
+                paths = [osp.join(directory, f"ckpt_step_{step}.pth") for step in steps]
+                result[0] = (directory, paths, steps)
+            else:
+                result[0] = resolve_sampling_checkpoints(cfg)
+        except Exception as exc:
+            result[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(result, src=0)
+    if result[1]:
+        raise RuntimeError(f"Sampling checkpoint resolution failed: {result[1]}")
+    directory, paths, steps = result[0]
+    with collective_guard("Sampling checkpoint visibility"):
+        for path in paths:
+            wait_readable(path, timeout if runtime.num_nodes > 1 else 0)
+    require_agreement("Sampling checkpoints", (paths, steps))
+    return directory, paths, steps
+
+
+def _save_image(img_array, path):
+    tmp = tempfile.NamedTemporaryFile(dir=osp.dirname(path), prefix=".tmp_", suffix=".part", delete=False)
+    try:
+        with tmp:
+            Image.fromarray(img_array).save(tmp, format="PNG")
+        os.replace(tmp.name, path)
+    finally:
+        if osp.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
+@contextmanager
+def _sample_writes(limit):
+    """Bound host memory and join outstanding writes before expert statistics."""
+    pending = deque()
+    with collective_guard("Sampling and image writes"), ThreadPoolExecutor(max_workers=8) as pool:
+        def submit(fn, *args):
+            if len(pending) >= limit:
+                pending.popleft().result()
+            pending.append(pool.submit(fn, *args))
+
+        yield submit
+        while pending:
+            pending.popleft().result()
+
+
+def _sampling_seed(global_seed, rank):
+    return global_seed + rank
+
+
+def _sample_batch_index(iteration, world_size, global_rank):
+    return iteration * world_size + global_rank
 
 
 def _sampling_input_batches(num_batches, batch_size, latent_shape, num_classes, device, *, prefix_batches=0):
@@ -426,30 +480,15 @@ def _sampling_input_batches(num_batches, batch_size, latent_shape, num_classes, 
 
 @torch.no_grad
 def worker(gpu, cfg):
-    cfg.gpu = gpu
-    cfg.rank = cfg.pmi_rank * cfg.gpus_per_machine + gpu
-    cfg.seed = cfg.global_seed * cfg.pmi_world_size + cfg.rank
+    runtime = worker_runtime(cfg, gpu)
+    cfg.seed = _sampling_seed(cfg.global_seed, cfg.rank)
     torch.manual_seed(cfg.seed)
-
+    init_distributed_process_group(runtime)
+    cfg.checkpoint_dir, cfg.val_loss_model, cfg.val_loss_model_steps = _sampling_checkpoints(cfg, runtime)
     setup_logging(cfg.output_dir, cfg.rank)
 
-    # init distributed processes
-    torch.cuda.set_device(gpu)
-    dist.init_process_group(
-        backend='nccl',
-        rank=cfg.rank,
-        world_size=cfg.world_size,
-        timeout=datetime.timedelta(hours=5)
-    )
-
     logging.info('Initializing VAE, Inception')
-
-    # [model] vae — rank 0 downloads first, others wait then load from cache
-    vae_path = getattr(cfg, 'vae_path', None)
-    if cfg.rank == 0:
-        load_vae(cfg.sd_vae_ft_mse_vae_path, vae_path=vae_path)
-    dist.barrier()
-    vae = load_vae(cfg.sd_vae_ft_mse_vae_path, vae_path=vae_path)
+    vae = prepare_vae_cache(cfg.sd_vae_ft_mse_vae_path, getattr(cfg, 'vae_path', None), runtime, load_vae)
     vae = vae.eval().to(gpu)
     latent_shape = (4, 1, cfg.image_size // 8, cfg.image_size // 8)
 
@@ -496,10 +535,11 @@ def worker(gpu, cfg):
                     and not getattr(model, 'is_corr_router_model', False)):
                 raise ValueError('corr_reference_velocity=cfg requires a correction-router model')
 
-            checkpoint = _load_project_checkpoint(ckpt_path, map_location='cpu')
-            missing_key, unexpected_key = model.load_state_dict(
-                checkpoint['ema_model_state_dict'], strict=bool(getattr(cfg, 'sample_checkpoint_dir', None))
-            )
+            with collective_guard("Sampling checkpoint load"):
+                checkpoint = _load_project_checkpoint(ckpt_path, map_location='cpu')
+                missing_key, unexpected_key = model.load_state_dict(
+                    checkpoint['ema_model_state_dict'], strict=bool(getattr(cfg, 'sample_checkpoint_dir', None))
+                )
             logging.info(f"missing key: {missing_key}")
             logging.info(f"unexpected key: {unexpected_key}")
 
@@ -523,81 +563,71 @@ def worker(gpu, cfg):
             uses_corr_reference = getattr(model.module, 'is_corr_router_model', False)
             pbar = range(iterations)
             pbar = tqdm(pbar) if cfg.rank == 0 else pbar
-            save_executor = ThreadPoolExecutor(max_workers=8)
+            with _sample_writes(4 * n) as submit:
+                # Which images already exist, read with one directory listing.  A glob per batch
+                # re-read the whole directory (up to 50K entries) while the GPU waited: about 5 s
+                # per batch on CubeFS (2026-10-14).  No batch writes another batch's indices, so
+                # this listing answers what the per-batch glob did.
+                existing_image_indices = set()
+                if not cfg.save_inception_features:
+                    for file_name in os.listdir(cfg.sample_images_folder_dir):
+                        if file_name.startswith('img') and file_name.endswith('.png') and '_class' in file_name:
+                            existing_image_indices.add(file_name[len('img'):file_name.index('_class')])
 
-            # Which images already exist, read with one directory listing.  A glob per batch
-            # re-read the whole directory (up to 50K entries) while the GPU waited: about 5 s
-            # per batch on CubeFS (2026-10-14).  No batch writes another batch's indices, so
-            # this listing answers what the per-batch glob did.
-            existing_image_indices = set()
-            if not cfg.save_inception_features:
-                for file_name in os.listdir(cfg.sample_images_folder_dir):
-                    if file_name.startswith('img') and file_name.endswith('.png') and '_class' in file_name:
-                        existing_image_indices.add(file_name[len('img'):file_name.index('_class')])
+                # The 500K first-step reevaluation uses one process per CFG.
+                # Replay its earlier CFGs' input draws to match the source run.
+                prefix_guides = getattr(cfg, '_sample_rng_prefix_guide_count', 0)
+                inputs = _sampling_input_batches(
+                    iterations, n, latent_shape, cfg.num_classes, gpu, prefix_batches=prefix_guides * iterations
+                )
+                for i, (noise, y) in zip(pbar, inputs):
+                    y_null = torch.tensor([cfg.num_classes] * n, device=gpu)
 
-            # The 500K first-step reevaluation uses one process per CFG.
-            # Replay its earlier CFGs' input draws to match the source run.
-            prefix_guides = getattr(cfg, '_sample_rng_prefix_guide_count', 0)
-            inputs = _sampling_input_batches(
-                iterations, n, latent_shape, cfg.num_classes, gpu, prefix_batches=prefix_guides * iterations
-            )
-            for i, (noise, y) in zip(pbar, inputs):
-                y_null = torch.tensor([cfg.num_classes] * n, device=gpu)
+                    global_index = _sample_batch_index(i, cfg.world_size, cfg.rank)
 
-                global_index = i * cfg.world_size + cfg.rank
-                
-                if cfg.save_inception_features:
-                    inception_file_path = os.path.join(cfg.sample_inception_features_folder_dir, f"{global_index:06d}.npy")
-                    if os.path.exists(inception_file_path):
-                        if cfg.rank == 0:
-                            logging.info(f"Skipping batch with global_index {global_index} because inception feature file exists.")
-                        continue
-                else:
-                    batch_complete = all(
-                        f"{global_index * n + img_idx:06d}" in existing_image_indices
-                        for img_idx in range(n)
-                    )
+                    if cfg.save_inception_features:
+                        inception_file_path = os.path.join(cfg.sample_inception_features_folder_dir, f"{global_index:06d}.npy")
+                        if os.path.exists(inception_file_path):
+                            if cfg.rank == 0:
+                                logging.info(f"Skipping batch with global_index {global_index} because inception feature file exists.")
+                            continue
+                    else:
+                        batch_complete = all(
+                            f"{global_index * n + img_idx:06d}" in existing_image_indices
+                            for img_idx in range(n)
+                        )
 
-                    if batch_complete:
-                        if cfg.rank == 0:
-                            logging.info(f"Skipping batch with global_index {global_index} because all image files exist.")
-                        continue
-                
-                # Reuse packed weights across the denoising passes of this batch.
-                with amp.autocast(dtype=cfg.val_param_dtype), grouped_moe_nograd_weight_cache():
-                    x0 = denoise_latents(
-                        model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference,
-                        expert_load=expert_load,
-                    )
-                if expert_load is not None:
-                    expert_load.mark_batch(global_index)
-                
-                samples = vae.decode(x0.squeeze(2) / 0.18215).sample
-                samples = torch.clamp(127.5 * samples + 128.0, 0, 255)
+                        if batch_complete:
+                            if cfg.rank == 0:
+                                logging.info(f"Skipping batch with global_index {global_index} because all image files exist.")
+                            continue
 
-                for img_idx in range(samples.size(0)):
-                    sample = samples[img_idx]
-                    class_label = y[img_idx].item()
-                    sample = sample.cpu()
-                    sample = sample.permute(1, 2, 0).numpy().astype(np.uint8)
-                    image_filename = f"img{global_index * n + img_idx:06d}_class{class_label}.png"
-                    image_path = os.path.join(cfg.sample_images_folder_dir, image_filename)
-            
-                    def save_image(img_array, path):
-                        img = Image.fromarray(img_array)
-                        img.save(path)
-                    
-                    save_executor.submit(save_image, sample, image_path)
+                    # Reuse packed weights across the denoising passes of this batch.
+                    with amp.autocast(dtype=cfg.val_param_dtype), grouped_moe_nograd_weight_cache():
+                        x0 = denoise_latents(
+                            model_val, noise, y, y_null, cfg, current_guide_scale, gpu, uses_corr_reference,
+                            expert_load=expert_load,
+                        )
+                    if expert_load is not None:
+                        expert_load.mark_batch(global_index)
 
-                if cfg.save_inception_features:
-                    inception_feature = inception(samples / 255.).cpu().numpy()
-                    
-                    def save_inception_feature(feature, path):
-                        np.save(path, feature)
-                    
-                    save_executor.submit(save_inception_feature, inception_feature, inception_file_path)
+                    samples = vae.decode(x0.squeeze(2) / 0.18215).sample
+                    samples = torch.clamp(127.5 * samples + 128.0, 0, 255)
 
-            save_executor.shutdown(wait=True)
+                    for img_idx in range(samples.size(0)):
+                        sample = samples[img_idx]
+                        class_label = y[img_idx].item()
+                        sample = sample.cpu()
+                        sample = sample.permute(1, 2, 0).numpy().astype(np.uint8)
+                        image_filename = f"img{global_index * n + img_idx:06d}_class{class_label}.png"
+                        image_path = os.path.join(cfg.sample_images_folder_dir, image_filename)
+
+                        submit(_save_image, sample, image_path)
+
+                    if cfg.save_inception_features:
+                        inception_feature = inception(samples / 255.).cpu().numpy()
+
+                        submit(np.save, inception_file_path, inception_feature)
             dist.barrier()
 
             if expert_load is not None:

@@ -107,6 +107,18 @@ same seed and CFG order [1.0, 1.5], generating 50K images per CFG. The shared
 skips completed reference modes and resumes incomplete modes without retraining.
 
 ### End-to-End Scripts
+
+#### XL 2×4 on DLC
+
+The two 2026-12-16 XL wrappers still use eight GPUs on one host by default.
+For two hosts use `--peer ROLE` once, `--auto` on both hosts or the explicit
+`PROMOE_NNODES=2` launch environment in the [runbook](doc/guides/ProMoE-REPA.md#xl-2x4).
+New two-host wrappers require `new_run.sh --nodes 2 --gpus 8` and the shared
+L/XL corr_router pipeline. On each host a persistent Bash child calls
+`promoe_claim_gpus 4` or the operator supplies four local IDs. Keep the global
+eight-card YAML unchanged during training. Node 0 alone evaluates and plans
+resume and gate actions. The output lease spans all phases and topologies.
+The GPU allocation rules below describe the single-host path.
 Scripts under `scripts/` run train + sample + eval in one go. Organized by experiment family:
 
 | Directory | Variants |

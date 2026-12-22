@@ -15,6 +15,10 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
 import sample
+import sample_expert_load
+from evaluation.png_batches import validated_png_files
+from distributed_runtime import resolve_distributed_launch
+from test.test_distributed_runtime import worker_env
 from models import models_DiT, models_ProMoE_TC as tc
 from models import models_ProMoE_TC_dualreg, models_ProMoE_TC_expert_contra
 from models import models_ProMoE_TC_expert_cos, models_ProMoE_TC_regcombo
@@ -205,6 +209,42 @@ class PersistenceTests(unittest.TestCase):
         self.directory = Path(tmp.name)
         self.cfg = settings(self.directory)
 
+    def test_png_atomic_publish_and_failed_rename(self):
+        data = np.zeros((4, 4, 3), dtype=np.uint8)
+        target = self.directory / "img000000_class5.png"
+        (self.directory / ".tmp_orphan.part").touch()
+        with sample._sample_writes(1) as submit:
+            submit(sample._save_image, data, target)
+            submit(sample._save_image, data, self.directory / "img000001_class6.png")
+        self.assertEqual(validated_png_files(self.directory, 1), [(target.name, 5)])
+        self.assertTrue(target.read_bytes().startswith(b"\x89PNG"))
+        with mock.patch("sample.os.replace", side_effect=OSError("full disk")):
+            with self.assertRaisesRegex(OSError, "full disk"):
+                with sample._sample_writes(1) as submit:
+                    submit(sample._save_image, data, target)
+        self.assertEqual([p.name for p in self.directory.glob("*.part")], [".tmp_orphan.part"])
+
+    def test_topology_invariant_noise_labels_and_global_image_indices(self):
+        indices = set()
+        with torch.random.fork_rng(devices=[]), mock.patch.object(torch.cuda, "manual_seed_all") as cuda_seed:
+            for node in range(2):
+                for local_rank in range(4):
+                    rank = 4 * node + local_rank
+                    with mock.patch.dict("os.environ", worker_env(rank), clear=True):
+                        rt = resolve_distributed_launch()
+                    args = (3, 2, (4, 1, 2, 2), 1000, "cpu")
+                    torch.default_generator.manual_seed(42 + rank)
+                    reference = list(sample._sampling_input_batches(*args))
+                    torch.default_generator.manual_seed(sample._sampling_seed(42, rt.global_rank))
+                    for ref, current in zip(reference, sample._sampling_input_batches(*args)):
+                        self.assertTrue(all(torch.equal(a, b) for a, b in zip(ref, current)))
+                    for i in range(49):
+                        batch = sample._sample_batch_index(i, rt.world_size, rt.global_rank)
+                        self.assertEqual(batch, i * 8 + rank)
+                        indices.update(range(128 * batch, 128 * (batch + 1)))
+            cuda_seed.assert_not_called()
+        self.assertEqual(indices, set(range(50176)))
+
     def test_resume_atomic_merge_skips_and_metadata(self):
         model = h.build_conference().eval()
         cfg = self.cfg
@@ -319,6 +359,17 @@ def _ddp_worker(rank, directory):
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=(directory / "init").as_uri())
     try:
         cfg = settings(directory)
+        with mock.patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+            try:
+                with sample._sample_writes(1) as submit:
+                    if rank == 1:
+                        submit(sample._save_image, np.zeros((4, 4, 3), dtype=np.uint8),
+                               directory / "absent" / "img000000_class0.png")
+            except RuntimeError as error:
+                assert "rank 1" in str(error) and "FileNotFoundError" in str(error)
+            else:
+                raise AssertionError("write error did not reach every rank")
+            reduce.assert_not_called()
         model = DistributedDataParallel(h.perturb(h.build_conference()), broadcast_buffers=False).eval()
         expected = torch.zeros(cfg.sample_steps, 2, 4, dtype=torch.int64)
         for batch_ids in ((0, 1), (3,), (2,), ()):
@@ -332,7 +383,12 @@ def _ddp_worker(rank, directory):
                             expected[:, j] += torch.stack([r[2] for r in rows])
                         load.mark_batch(index)
                 reduce.assert_not_called()
-                finish(load, cfg, scale=1.0)
+                with mock.patch.object(sample_expert_load, "_save", wraps=sample_expert_load._save) as save:
+                    finish(load, cfg, scale=1.0)
+                    if rank:
+                        save.assert_not_called()
+                    elif batch_ids:
+                        save.assert_called_once()
                 reduce.assert_called_once()
         dist.reduce(expected, dst=0)
         if rank == 0:

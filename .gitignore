@@ -12,6 +12,9 @@ latent_paths_cache.txt
 .DS_Store
 *.log
 *.log.lock
+/logs/.xl-*/
+/scripts/_run_times/.two_node_sessions/
+/scripts/_run_times/.experiment_locks/
 
 ######################
 /literature/*
