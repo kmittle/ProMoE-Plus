@@ -133,7 +133,7 @@ below follow `ref_token_delta_sigma_`. Omitted `detach_inputs` defaults to `true
 | 3 | B | `align_lam0p005` | December 19 B KL weight ×10, giving `0.005` |
 | 4 | B | `align_lam0p00005` | December 19 B KL weight ÷10, giving `0.00005` |
 | 5 | B | `no_align_no_input_detach` | December 21 `no_align` with `detach_inputs: false` |
-| 6 | L | `no_align` | December 19 L with `align_lam: 0.0`, default input detach and a 300K-only schedule |
+| 6 | L | `no_align` | Only `align_lam: 0.0` changes in the December 19 L YAML. Input detach stays on by default. |
 | 7 | L | `no_align_no_input_detach` | Row 6 with only `detach_inputs: false` |
 
 Rows 3 and 4 change only `clean_route_config.align_lam`. With the December 21
@@ -141,10 +141,9 @@ Rows 3 and 4 change only `clean_route_config.align_lam`. With the December 21
 `0.0005` and `0.005`. Row 3 uses KL and row 1 uses centered MSE at the same
 coefficient.
 
-Compare rows 6 and 7 at 300K to isolate input detach on L. Row 6 matches
-the December 21 B `ref_token_delta_sigma_no_align` settings for the corrector
-and alignment. Row 7 matches row 5. Both L runs use the 300K-only schedule
-below, including on resume.
+Compare rows 6 and 7 at both 300K and 500K to isolate input detach on L.
+Row 6 matches the December 21 B `ref_token_delta_sigma_no_align` settings
+for the corrector and alignment. Row 7 matches row 5.
 
 Rows 5 and 7 allow FM gradients through `δ` into `x_embedder` via `e` and
 earlier DiT blocks via `h` (a KL-enabled `no_input_detach` ablation is deferred
@@ -166,7 +165,7 @@ steps with `corr_reference_velocity: cfg`. Evaluate CFG 1.0 and 1.5 with
 |---|---|
 | B unless explicitly exempted | Continue to 500K only if CFG 1.0 FID < 30.86 **and** CFG 1.5 FID < 9.73. |
 | December 19 L `ref_token_only` and `ref_token_delta_sigma` | Continue only if CFG 1.0 FID < 14.29. Both family scripts set `CFG1_300K_FID_GATE_LIMIT="14.29"`. |
-| L `ref_token_delta_sigma_no_align` and `ref_token_delta_sigma_no_align_no_input_detach` | Stop at 300K. Keep `num_steps: 300001` and `step_list_for_sample: [300000]`. There is no FID threshold or 500K phase. |
+| L `ref_token_delta_sigma_no_align` and `ref_token_delta_sigma_no_align_no_input_detach` | Continue the same run to 500K without a FID threshold and evaluate both CFGs again. Use `num_steps: 500001` and `step_list_for_sample: [300000, 500000]`. |
 | Earlier L/XL runs with a 500K phase and no configured limit | Continue the same run to 500K and evaluate both CFGs again. |
 
 Use [the B pipeline](scripts/corr_router/_reference_dropout_train_sample_eval.sh)

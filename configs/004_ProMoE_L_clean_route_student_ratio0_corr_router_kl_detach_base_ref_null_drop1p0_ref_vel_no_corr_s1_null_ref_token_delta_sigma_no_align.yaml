@@ -1,6 +1,6 @@
 # L {e, h, delta_sigma} corrector-only control (align_lam=0.0, default detach_inputs=true).
 # Single-variable detached control for 2026-12-22 L no_align_no_input_detach and L counterpart to 2026-12-21 B no_align.
-# 300K only. Evaluate CFG 1.0 and 1.5 (50K each) and stop without a continuation gate.
+# Evaluate CFG 1.0 and 1.5 (50K each) at 300K and 500K. No 300K FID threshold.
 model_name: ProMoE_TC_L_clean_route_corr_router
 gpu_ids: [0, 1, 2, 3]  # placeholder: the wrapper claims idle GPUs at launch
 image_size: 256
@@ -15,7 +15,7 @@ use_encoded_latents: true
 latent_data_path: /mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz
 resume_checkpoint: true
 log_interval: 10
-num_steps: 300001
+num_steps: 500001
 save_ckpt_interval: 50000
 DiT_L_config:
   qk_norm: false
@@ -65,7 +65,7 @@ DiT_L_config:
     use_top_k_for_routing_contrastive: true
     routing_contrastive_temperature: 0.07
 corr_reference_velocity: cfg
-step_list_for_sample: [300000]
+step_list_for_sample: [300000, 500000]
 num_fid_samples: 50000
 sample_batch_size: 128
 sample_steps: 250

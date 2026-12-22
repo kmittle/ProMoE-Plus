@@ -567,14 +567,13 @@ class NoInputDetachManifestTests(unittest.TestCase):
         self.assertEqual(actual["sample_steps"], 250)
         self._check_output_guard(stem, MODEL_NAME)
 
-    def test_l_no_align_exact_three_changes_and_output_guard(self):
+    def test_l_no_align_only_changes_alignment_weight_and_output_guard(self):
         expected = load_yaml(L_PARENT)
         dit = expected["DiT_L_config"]
         self.assertEqual(expected["num_steps"], 500001)
         self.assertEqual(expected["step_list_for_sample"], [300000, 500000])
         self.assertEqual(dit["clean_route_config"]["align_lam"], 0.0005)
         self.assertNotIn("detach_inputs", dit["corr_router_config"])
-        expected.update(num_steps=300001, step_list_for_sample=[300000])
         dit["clean_route_config"]["align_lam"] = 0.0
         actual = load_yaml(L_CONTROL)
         self.assertEqual(actual, expected)
@@ -645,7 +644,8 @@ class NoInputDetachManifestTests(unittest.TestCase):
                     continue  # The KL weight sweep suite checks its own execution chains.
                 self.assertIn("detach_inputs", cells[0])
                 if model == L_MODEL:
-                    self.assertIn("300K-only", cells[0])
+                    self.assertIn("300K 双档评估有效后续训至 500K", cells[0])
+                    self.assertIn("不设 FID 阈值", cells[0])
                     self.assertIn("detach_inputs=true" if stem == L_CONTROL else "detach_inputs 设为 false", cells[0])
                 self._check_launch(stem, model, output)
 
@@ -675,9 +675,12 @@ class NoInputDetachManifestTests(unittest.TestCase):
             self.assertNotIn("CFG1_300K_FID_GATE_LIMIT", script)
             self.assertIn('source "${SCRIPT_DIR}/_L_corr_router_train_sample_eval.sh"', script.splitlines())
             counterpart = PARENT if stem == L_CONTROL else STEM
-            details = ("ProMoE-TC L", counterpart, "300K-only", "不续训 500K", "不设 FID 阈值", "恢复时")
+            details = (
+                "ProMoE-TC L", counterpart, "num_steps: 500001", "step_list_for_sample: [300000, 500000]",
+                "续训至 500K", "不设 FID 阈值", "恢复时复核",
+            )
             if stem == L_CONTROL:
-                details += (L_STEM, "第 6 组", "第 7 组", "num_steps: 300001", "step_list_for_sample: [300000]")
+                details += (L_STEM, "第 6 组", "第 7 组")
             else:
                 details += ("第 5 组",)
         else:
@@ -695,13 +698,13 @@ class NoInputDetachManifestTests(unittest.TestCase):
             self.assertIn(value, description)
 
 
-class L300KOnlyPipelineTests(unittest.TestCase):
+class L500KPipelineTests(unittest.TestCase):
     """Run the shared shell loop in isolation with CPU stubs for every GPU entrypoint."""
 
     stem = L_STEM
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=ROOT / "test", prefix=".l_300k_")
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / "test", prefix=".l_500k_")
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
         config, self.semantic, self.output = experiment_paths(self.stem, L_MODEL)
@@ -724,8 +727,10 @@ cpu_stub() {
             CUDA_VISIBLE_DEVICES="" "$TEST_PYTHON" -B "$@" ;;
         train.py)
             [[ "$2" == --config && "${3##*/}" == "${CONFIG##*/}" ]] || return 91
-            echo "train" >> "$REPO_ROOT/calls"
-            cp "$3" "$REPO_ROOT/training.yaml" ;;
+            echo "train $step" >> "$REPO_ROOT/calls"
+            cp "$3" "$REPO_ROOT/training_$step.yaml"
+            mkdir -p "$OUTPUT_BASE/checkpoints"
+            echo checkpoint > "$OUTPUT_BASE/checkpoints/ckpt_step_$step.pth" ;;
         sample.py)
             [[ "$2" == --config && "$3" == "$CONFIG" && "$4" == --step_list_for_sample ]] || return 92
             echo "sample $5" >> "$REPO_ROOT/calls"
@@ -741,7 +746,7 @@ cpu_stub() {
 }
 """)
 
-    def run_pipeline(self, *, resume=False, pin=False):
+    def run_pipeline(self, *, resume=False, pin=False, invalid_300k=False):
         env = dict(
             PATH=os.environ["PATH"], TEST_PYTHON=sys.executable, TMPDIR=str(self.repo),
             CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
@@ -753,9 +758,12 @@ cpu_stub() {
         proc = subprocess.run(
             ["bash", self.semantic], cwd=self.repo, env=env, text=True, capture_output=True, timeout=15,
         )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("All done.", proc.stdout)
-        self.assertNotIn("500000", proc.stdout)
+        if invalid_300k:
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("missing or invalid configured 300K evaluations", proc.stderr)
+        else:
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("All done.", proc.stdout)
         self.assertNotIn("300K gate", proc.stdout)
         return calls.read_text().splitlines()
 
@@ -764,41 +772,73 @@ cpu_stub() {
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"checkpoint")
 
-    EVALUATION = [
-        "sample 300000",
-        "eval step300000/img256_cfg1.0_seed0_FID50K_bs128_ema_corr_ref_cfg/images 50000",
-        "eval step300000/img256_cfg1.5_seed0_FID50K_bs128_ema_corr_ref_cfg/images 50000",
-    ]
+    @staticmethod
+    def evaluation(step):
+        return [
+            f"sample {step}",
+            f"eval step{step}/img256_cfg1.0_seed0_FID50K_bs128_ema_corr_ref_cfg/images 50000",
+            f"eval step{step}/img256_cfg1.5_seed0_FID50K_bs128_ema_corr_ref_cfg/images 50000",
+        ]
 
-    def test_fresh_and_resume_completed_300k(self):
-        self.assertEqual(self.run_pipeline(), ["train", *self.EVALUATION])
-        training = yaml.safe_load((self.repo / "training.yaml").read_text())
-        self.assertEqual(training, load_yaml(self.stem))
-        self.checkpoint(300000)
+    def check_training(self, step, resume_step=None):
+        training = yaml.safe_load((self.repo / f"training_{step}.yaml").read_text())
+        expected = load_yaml(self.stem)
+        expected["num_steps"] = step + 1
+        if resume_step is not None:
+            expected["resume_checkpoint_step"] = resume_step
+        self.assertEqual(training, expected)
+
+    def check_both_phases(self, resume_step=None):
+        # Stub FID 20.0 exceeds the December 19 limit of 14.29. Both arms still continue.
+        self.assertEqual(self.run_pipeline(resume=resume_step is not None), [
+            "train 300000", *self.evaluation(300000), "train 500000", *self.evaluation(500000),
+        ])
+        self.check_training(300000, resume_step)
+        self.check_training(500000, 300000)
+
+    def test_fresh_and_resume_completed_500k(self):
+        self.check_both_phases()
         self.assertEqual(self.run_pipeline(resume=True), [])
+        step = self.repo / self.output / "sample/step500000"
+        next(step.glob("*_cfg1.5_*/images_eval_openai.txt")).unlink()
+        self.assertEqual(self.run_pipeline(resume=True), self.evaluation(500000))
 
     def test_resume_before_300k_pins_latest_checkpoint(self):
         self.checkpoint(150000)
         self.checkpoint(250000)
-        self.assertEqual(self.run_pipeline(resume=True), ["train", *self.EVALUATION])
-        training = yaml.safe_load((self.repo / "training.yaml").read_text())
-        self.assertEqual(training, {**load_yaml(self.stem), "resume_checkpoint_step": 250000})
+        self.check_both_phases(resume_step=250000)
 
-    def test_resume_at_300k_completes_both_cfg_evaluations(self):
+    def test_resume_at_300k_evaluates_before_continuation(self):
         self.checkpoint(300000)
-        self.assertEqual(self.run_pipeline(resume=True), self.EVALUATION)
-        # Interrupted after the first CFG. The only phase must still finish.
+        self.assertEqual(self.run_pipeline(resume=True), [
+            *self.evaluation(300000), "train 500000", *self.evaluation(500000),
+        ])
+        self.check_training(500000, 300000)
+
+    def test_resume_after_300k_rechecks_metrics_and_uses_latest_checkpoint(self):
+        self.checkpoint(400000)
+        self.assertEqual(self.run_pipeline(resume=True, invalid_300k=True), [])
         step = self.repo / self.output / "sample/step300000"
-        cfg15 = next(step.glob("*_cfg1.5_*/images_eval_openai.txt"))
-        cfg15.unlink()
-        self.assertEqual(self.run_pipeline(resume=True, pin=True), self.EVALUATION)
-        # The checkpoint alone cannot make an invalid 300K evaluation complete.
-        cfg15.write_text("FID: 20.0\nInception Score: nan\n")
-        self.assertEqual(self.run_pipeline(resume=True), self.EVALUATION)
-        self.assertEqual(self.run_pipeline(resume=True), [])
+        for scale in ("1.0", "1.5"):
+            folder = step / f"img256_cfg{scale}_seed0_FID50K_bs128_ema_corr_ref_cfg"
+            folder.mkdir(parents=True)
+            (folder / "images_eval_openai.txt").write_text("FID: 20.0\nInception Score: 100.0\n")
+        self.assertEqual(self.run_pipeline(resume=True), ["train 500000", *self.evaluation(500000)])
+        self.check_training(500000, 400000)
+        # Even a completed 500K checkpoint must not hide invalid 300K metrics.
+        next(step.glob("*_cfg1.5_*/images_eval_openai.txt")).write_text("FID: 20.0\nInception Score: nan\n")
+        self.assertEqual(self.run_pipeline(resume=True, invalid_300k=True), [])
+
+    def test_pinned_resume_still_finishes_a_single_phase_schedule(self):
+        # Keep coverage of the shared helper's one-phase mode using a local fixture.
+        config, _, _ = experiment_paths(self.stem, L_MODEL)
+        single = dict(load_yaml(self.stem), num_steps=300001, step_list_for_sample=[300000])
+        (self.repo / config).write_text(yaml.safe_dump(single))
+        self.checkpoint(300000)
+        self.assertEqual(self.run_pipeline(resume=True, pin=True), self.evaluation(300000))
 
 
-class LNoAlign300KOnlyPipelineTests(L300KOnlyPipelineTests):
+class LNoAlign500KPipelineTests(L500KPipelineTests):
     stem = L_CONTROL
 
 

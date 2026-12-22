@@ -116,12 +116,12 @@ The [seven runs in priority order](scripts/_run_times/2026_12_22/commands.md) st
 3. B `align_lam0p005` sets `align_lam: 0.005` (×10).
 4. B `align_lam0p00005` sets `align_lam: 0.00005` (÷10).
 5. B `no_align_no_input_detach` adds `detach_inputs: false` to 12-21 B `no_align` (`align_lam: 0.0`).
-6. L `no_align` changes only `align_lam: 0.0`, `num_steps: 300001` and `step_list_for_sample: [300000]` vs 12-19 L KL. Omitted `detach_inputs` defaults to `true`.
+6. L `no_align` changes only `align_lam: 0.0` in the 12-19 L KL YAML. Omitted `detach_inputs` defaults to `true`.
 7. L `no_align_no_input_detach` adds only `detach_inputs: false` to row 6.
 
 Rows 3–4 change only `align_lam`. With 12-21 B `no_align` and 12-19 B KL, the four weights are `0`, `0.00005`, `0.0005` and `0.005`.
 
-B (1–5) requires both 300K FIDs strictly `< 30.86 / < 9.73` to continue to 500K, rechecked on resume. L (6–7) is 300K-only and stops after valid FID/IS for CFG 1.0 and 1.5 (50K each), including on resume. No L gate or 500K phase.
+B (1–5) requires both 300K FIDs strictly `< 30.86 / < 9.73` to continue to 500K, rechecked on resume. L (6–7) continues to 500K without a FID threshold after valid 300K FID/IS at both CFGs, rechecked on resume. Evaluate CFG 1.0 and 1.5 (50K each) at both checkpoints.
 
 ### Key Verified Milestones (B-scale 4-GPU unless noted; FID CFG 1.0 / CFG 1.5, 250 steps, 50K)
 
