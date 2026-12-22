@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align（2026-12-21，B 规模 {e, h, Δσ} 纯矫正器对照，`align_lam: 0.0` 且默认 `detach_inputs: true`）。
+
+核心改动 / Core changes（相对直接对照）:
+1. 关闭矫正器输入截断 / No corrector input detach。唯一改动是在 `corr_router_config` 中新增并设置 `detach_inputs: false`（默认 `true` 保持既有行为不变）。矫正器激活输入不再调用 `.detach()`：在当前 `{e, h, Δσ}` 配置下，参考图块嵌入 `e = x_embedder(x0_hat) + pos_embed` 与当前 MoE 层 token 表征 `h` 保留计算图，使 Flow Matching 经过专家门控 `s + δ` 回传至矫正器的梯度可继续反传回 `x_embedder` 与前序 DiT 主干层；`Δσ` 仍为无参数固定正余弦编码，生成参考 `x0_hat` 的辅助正反推前向仍保持无梯度。
+2. 纯矫正器设置 / Corrector-only setup。保持 `clean_route_config.align_lam: 0.0`（显式对齐梯度为零，保留干净图教师诊断），沿用 `{e, h, Δσ}`、`reference_time_mode: delta_sigma`、隐藏维 256、全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）以及零初始化输出层 `out`；第 0 步因 `out` 为零与父变体前向等价，参数结构完全一致。
+3. 训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均使用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时从自身检查点续训至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach/。

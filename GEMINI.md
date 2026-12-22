@@ -67,7 +67,7 @@
   - Scales injected auxiliary gradients by `(scaler.get_scale() if scaler.is_enabled() else 1.0) / grad_mix` via a lightweight `TorchDispatchMode` that propagates to C++ autograd worker threads; **short-circuits with zero overhead and exact bit-for-bit parity** when `grad_mix == 1` and `scaler` is disabled. Verified by `test/test_auxiliary_loss_backward.py`.
 - **Important nuance on per-block loss summation**:
   - Both `routing_contrastive_loss` and `clean_route` KL are injected per MoE block via `AddAuxiliaryLoss` (summed across blocks, not divided by `N_MoE`: B=6, L=12, XL=14).
-  - Under `align_detach_base=True`, each block's independent `corrector_i` receives only **1×** direct KL gradient (not `N_MoE×`), so not dividing KL by `N_MoE` is **not** a severe bug for `align_detach_base=True` (unlike the old `align_detach_base=False` 10/31 L/XL runs where `N_MoE` KL terms stacked onto the shared backbone).
+  - With `align_detach_base=True` and default `detach_inputs=True`, each corrector receives its own block's direct KL gradient. With `detach_inputs=False`, later KL terms can also reach preceding layers through the current token.
 
 ---
 
@@ -82,13 +82,13 @@ Registered models in `train.py`:
 ### `RoutingCorrector` Exact Inputs & Computation (`models/models_ProMoE_TC_corr_router.py`)
 Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialized ⇒ step 0 is bit-identical to base ProMoE):
 
-| Input | Exact Source | Shape | Detached? |
+| Input | Exact Source | Shape | Detached? (`detach_inputs=True` default) |
 |---|---|---|---|
-| `reference_embed` | `x_embedder(reference_x0) + pos_embed` (if `use_reference_dwconv=True`: `patch_ref + zero_init_dwconv3(patch_ref) + pos_embed`) | `(tokens, D)` | Yes (`dw_out` trainable) |
-| `scores` | Raw prototype cosine similarities `cos_sim` | `(tokens, E)` | Yes |
-| `condition` | DiT conditioning `c = t_embedder(σ * 1000) + y_embedder(label)` (`label`: ImageNet class index `0..999`, uncond `1000`) | `(N, D)` | Yes |
-| `reference_sigma_embed` | `sigma_ref` (default) uses `t_embedder(σ_ref * 1000)`. `log_gap` uses 64 sinusoidal features of `4 * log1p(1000 * Δσ)` and two scalars. `delta_sigma` uses D standard sinusoidal features of `1000 * Δσ`. Both relative modes bypass the backbone timestep MLP. | `(N, D)` for `sigma_ref` and `delta_sigma`, `(N, 66)` for `log_gap` | Yes |
-| `hidden_tokens` *(optional)* | Current MoE block's conditional input `hidden_states` (`use_token_input=True` only) | `(tokens, D)` | Yes |
+| `reference_embed` | `x_embedder(reference_x0) + pos_embed` (if `use_reference_dwconv=True`: `patch_ref + zero_init_dwconv3(patch_ref) + pos_embed`) | `(tokens, D)` | Default (`dw_out` always trainable; `patch_ref` attached if `False`) |
+| `scores` | Raw prototype cosine similarities `cos_sim` | `(tokens, E)` | Default (attached if `False`) |
+| `condition` | DiT conditioning `c = t_embedder(σ * 1000) + y_embedder(label)` (`label`: ImageNet class index `0..999`, uncond `1000`) | `(N, D)` | Default (attached if `False`) |
+| `reference_sigma_embed` | `sigma_ref` (default) uses `t_embedder(σ_ref * 1000)`. `log_gap` uses 64 sinusoidal features of `4 * log1p(1000 * Δσ)` and two scalars. `delta_sigma` uses D standard sinusoidal features of `1000 * Δσ`. Both relative modes bypass the backbone timestep MLP. | `(N, D)` for `sigma_ref` and `delta_sigma`, `(N, 66)` for `log_gap` | `sigma_ref`: default (attached if `False`); relative modes: fixed |
+| `hidden_tokens` *(optional)* | Current MoE block's conditional input `hidden_states` (`use_token_input=True` only) | `(tokens, D)` | Default (attached if `False`) |
 
 - **Hidden & output**:
   `hidden = reference_proj(ref) + score_proj(s) + condition_proj(c) + reference_sigma_proj(t_ref) [+ token_proj(h)]`
@@ -99,13 +99,29 @@ Per-MoE-block single-hidden-layer MLP (`hidden_dim = 256`, `out` zero-initialize
 - **Routing & gate**: `topk_scores, topk_idx = topk(cos_sim + delta, k=1)` with `router_weight_mode: identity`. Default `gate_score_source: "corrected"` weights FFN by `topk_scores`; opt-in `gate_score_source: "base"` (combo-only) weights FFN by `cos_sim.gather(1, topk_idx)` so FM gradients do not flow through `delta` while KL on `sg(s) + delta` still trains the corrector.
 
 ### Key Config Flags (`clean_route_config` & `corr_router_config`)
-- `clean_route_config`: `contrastive_source` (`student`), `teacher_sigma_ratio` (`0.0`), `align_lam` (`0.0005`), `align_loss_type` (`"kl"` default | `"mse"` raw-score per-token squared L2 | `"hard_ce"` top-1 CE; `dual_teacher`/`projector` reject non-`"kl"`), `align_temperature` (`0.07`), `align_start_step` / `align_warmup_steps` (`0`), `align_block_reduction` (`"sum"` default | `"mean"` divides per-block alignment weight by `len(moe_blocks)`), `teacher_input` (`clean` | `estimated` | `estimated_null`), `align_detach_base` (`True` in active mainline: alignment on `sg(s)+d`, routing/FM on `s+d`; mutually exclusive with `align_detach_correction`).
-- `corr_router_config`: `hidden_dim` (`256`), `skip_intervals` (`[1, 4, 5, 10, 20, 50]` in thousandths of σ, uniform draw), `no_reference_prob`, `previous_state_mode` (`model_velocity` default; `same_noise` is a known-leakage ablation only), `reference_mode` (`previous` default | `current` | `current_history` | `current_refined`), `reference_dropout_mode` (`zero` | `null_class`), `zero_reference_at_t1000` (bool), `use_reference_embedding` / `use_score_input` / `use_condition_input` / `use_reference_sigma_input` (default `True`), `delta_bound` (`None`), `delta_zero_mean` (`False`), `use_reference_dwconv` (`False`), `use_token_input` (`False`), `reference_velocity_use_corrector` (`True` default; `False` passes `reference=None` during training reference-velocity passes), `gate_score_source` (`"corrected"` default | `"base"` | `"decoupled"`, combo-only; `"decoupled"` adds a zero-init per-expert `gate_out` head with optional `gate_delta_bound` scaled-tanh clamping), `reference_time_mode` (`"sigma_ref"` default | `"log_gap"` | `"delta_sigma"`). Both relative modes use `Δσ = max(σ_ref - σ, 0)` and require `use_reference_sigma_input: true`.
+- `clean_route_config`: `contrastive_source` (`student`), `teacher_sigma_ratio` (`0.0`), `align_lam` (`0.0005`), `align_loss_type` (`"kl"` default | `"mse"` raw squared L2 | `"centered_mse"` / `"centered_l1"` per-token expert-centered squared L2 / L1 | `"hard_ce"` top-1 CE; `dual_teacher`/`projector` reject non-`"kl"`), `align_temperature` (`0.07`), `align_start_step` / `align_warmup_steps` (`0`), `align_block_reduction` (`"sum"` default | `"mean"` divides per-block alignment weight by `len(moe_blocks)`), `teacher_input` (`clean` | `estimated` | `estimated_null`), `align_detach_base` (`True` in active mainline: alignment on `sg(s)+d`, routing/FM on `s+d`; mutually exclusive with `align_detach_correction`).
+- `corr_router_config`: `hidden_dim` (`256`), `skip_intervals` (`[1, 4, 5, 10, 20, 50]` in thousandths of σ, uniform draw), `no_reference_prob`, `previous_state_mode` (`model_velocity` default; `same_noise` is a known-leakage ablation only), `reference_mode` (`previous` default | `current` | `current_history` | `current_refined`), `reference_dropout_mode` (`zero` | `null_class`), `zero_reference_at_t1000` (bool), `use_reference_embedding` / `use_score_input` / `use_condition_input` / `use_reference_sigma_input` (default `True`), `detach_inputs` (`True` default; `False` keeps active backbone corrector inputs attached to autograd while reference rollback stays `no_grad`), `delta_bound` (`None`), `delta_zero_mean` (`False`), `use_reference_dwconv` (`False`), `use_token_input` (`False`), `reference_velocity_use_corrector` (`True` default; `False` passes `reference=None` during training reference-velocity passes), `gate_score_source` (`"corrected"` default | `"base"` | `"decoupled"`, combo-only; `"decoupled"` adds a zero-init per-expert `gate_out` head with optional `gate_delta_bound` scaled-tanh clamping), `reference_time_mode` (`"sigma_ref"` default | `"log_gap"` | `"delta_sigma"`). Both relative modes use `Δσ = max(σ_ref - σ, 0)` and require `use_reference_sigma_input: true`.
 - Sampling: `corr_reference_velocity: cfg` (required), `corr_skip_first_step_corrector` (default `False`).
 
 ---
 
-## 5. Mainline Experiment Ledger & Current Batches (as of 2026-12-06)
+## 5. Mainline Experiment Ledger & Current Batches
+
+### 2026-12-22 B/L input-detach, centered MSE/L1 & B KL weight sweep
+
+The [seven runs in priority order](scripts/_run_times/2026_12_22/commands.md) start fresh on 4 GPUs each with `{e, h, Δσ}` and null-class reference passes under `no_grad`.
+
+1. B `align_centered_mse` changes only `align_loss_type` to `centered_mse` vs 12-21 B `align_mse` (weight `0.005`, uncentered `s + δ` routing, KL diagnostics at `0.07`).
+2. B `align_centered_l1` uses `centered_l1` at `0.001` with row 1's centering and L1 summed over experts.
+3. B `align_lam0p005` sets `align_lam: 0.005` (×10).
+4. B `align_lam0p00005` sets `align_lam: 0.00005` (÷10).
+5. B `no_align_no_input_detach` adds `detach_inputs: false` to 12-21 B `no_align` (`align_lam: 0.0`).
+6. L `no_align` changes only `align_lam: 0.0`, `num_steps: 300001` and `step_list_for_sample: [300000]` vs 12-19 L KL. Omitted `detach_inputs` defaults to `true`.
+7. L `no_align_no_input_detach` adds only `detach_inputs: false` to row 6.
+
+Rows 3–4 change only `align_lam`. With 12-21 B `no_align` and 12-19 B KL, the four weights are `0`, `0.00005`, `0.0005` and `0.005`.
+
+B (1–5) requires both 300K FIDs strictly `< 30.86 / < 9.73` to continue to 500K, rechecked on resume. L (6–7) is 300K-only and stops after valid FID/IS for CFG 1.0 and 1.5 (50K each), including on resume. No L gate or 500K phase.
 
 ### Key Verified Milestones (B-scale 4-GPU unless noted; FID CFG 1.0 / CFG 1.5, 250 steps, 50K)
 

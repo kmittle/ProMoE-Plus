@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_centered_l1
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_centered_l1.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_centered_mse（2026-12-22，去均值 MSE）与 B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19，KL 对齐）。
+
+核心改动 / Core changes（相对直接对照）:
+1. 逐 token 去均值 L1 / Centered L1。将 `clean_route_config.align_loss_type` 设为 `centered_l1`，并将 `align_lam` 按 KL（5e-4, τ=0.07）与 `centered_mse`（0.005）的逐 token 梯度范数标定为 `0.001`。对学生分数 `sg(s) + δ` 和干净图教师分数分别减去该 token 在 12 个专家上的均值，再按专家求绝对差和、按 token 求平均，不按标准差归一化。该损失忽略逐 token 整体平移，温度 0.07 仅用于对齐诊断中的 KL 等统计。
+2. 矫正器与路由 / Corrector and routing。沿用 `{e, h, Δσ}`、`reference_time_mode: delta_sigma`、隐藏维 256 和全空类速度正反推，保持默认 `detach_inputs: true`。`align_detach_base: true` 使对齐梯度仅更新矫正器。去均值只用于对齐，专家选择和加权仍用 `s + δ`。
+3. 训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 使用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时从自身检查点续训至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_centered_l1/。

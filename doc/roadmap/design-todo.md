@@ -1,5 +1,29 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## B/L 规模三输入矫正器的输入截断、仅去均值 MSE/L1 与 B KL 权重 10 倍对数搜索（2026-12-22）
+
+[12 月 22 日启动表](../../scripts/_run_times/2026_12_22/commands.md)按研究重要性排定五组 B 规模实验和两组 L 规模 300K-only 实验：最先验证去均值 MSE / L1 度量无关性（第 1、2 组），其次在 B 规模做 KL 权重 `×10 / ÷10` 寻优（第 3、4 组），最后推进 B/L 纯矫正器输入截断对照（第 5–7 组；完整 KL 下关闭输入 detach 待最优 KL 权重确定后再补）。
+
+| 顺序 | 规模与配置后缀 | 直接对照 | 相对母版的改动 |
+|---|---|---|---|
+| 1 | B `_ref_token_delta_sigma_align_centered_mse` | 12-21 B `_ref_token_delta_sigma_align_mse`（`align_lam: 0.005`） | `clean_route_config.align_loss_type: centered_mse` |
+| 2 | B `_ref_token_delta_sigma_align_centered_l1` | 第 1 组 B `_align_centered_mse` / 12-19 KL 母版 | `clean_route_config.align_loss_type: centered_l1`、`align_lam: 0.001` |
+| 3 | B `_ref_token_delta_sigma_align_lam0p005` | 12-19 B `_ref_token_delta_sigma`（`align_lam: 0.0005`） | 仅改 `clean_route_config.align_lam: 0.005`（×10 档） |
+| 4 | B `_ref_token_delta_sigma_align_lam0p00005` | 12-19 B `_ref_token_delta_sigma`（`align_lam: 0.0005`） | 仅改 `clean_route_config.align_lam: 0.00005`（÷10 档） |
+| 5 | B `_ref_token_delta_sigma_no_align_no_input_detach` | 12-21 B `_ref_token_delta_sigma_no_align`（`align_lam: 0.0`） | `corr_router_config.detach_inputs: false` |
+| 6 | L `_ref_token_delta_sigma_no_align` | 12-19 L `_ref_token_delta_sigma` | `align_lam: 0.0`、`num_steps: 300001`、`step_list_for_sample: [300000]`，不设 `detach_inputs` |
+| 7 | L `_ref_token_delta_sigma_no_align_no_input_detach` | 第 6 组 L `_ref_token_delta_sigma_no_align` | 仅新增 `corr_router_config.detach_inputs: false` |
+
+- **第 1、2 组仅去均值 MSE / L1（`centered_mse` / `centered_l1`）**。令 `C(v) = v - mean_experts(v)`，学生与教师分别沿专家维去均值（不除以标准差）。`centered_mse` 保持权重 `0.005`，每层对齐损失为 `0.005 * mean_tokens(sum_experts((C(sg(s) + δ) - C(s_clean))²))`；`centered_l1` 计算绝对差和 `0.001 * mean_tokens(sum_experts(|C(sg(s) + δ) - C(s_clean)|))`，权重 `0.001` 按 KL（5e-4, τ=0.07）与 `centered_mse`（0.005）的逐 token 梯度范数标定（L1 梯度不随残差缩小，需避开 `0.005` 的 ~6–8× 过强梯度）。两项均与温度无关，KL 诊断继续使用 0.07；`align_detach_base: true` 使对齐梯度仅更新矫正器，实际路由与专家加权仍用未去均值的 `s + δ`，保持 `delta_zero_mean` 关闭。
+- **第 3、4 组搜索 B 规模 KL 权重**。在 `align_detach_base: true` 和默认 `detach_inputs: true` 下，KL 梯度只更新各层矫正器。两组从第 0 步启用固定权重，温度保持 `0.07`，无延迟或预热。与 12-19 B 母版和 12-21 B `no_align` 合并后共有 4 点 `{0, 5e-5, 5e-4, 5e-3}`，三个正权重相邻相差 10 倍，零权重单列对照。第 3 组和第 1 组的权重同为 `0.005`，对齐目标分别是 KL 和去均值 MSE。
+- **第 5、6、7 组比较纯矫正器的输入截断**。三组都将显式对齐权重设为 0，保留干净图教师诊断、Flow Matching（FM）和学生路由对比学习。第 6 组沿用默认 `detach_inputs: true`，对应 12-21 B 规模 `no_align`。第 5、7 组设为 `false`，使 FM 梯度可经矫正器的参考图嵌入 `e` 和当前层 token 表征 `h` 回传到 `x_embedder` 与前序 DiT 层。辅助正反推仍在 `no_grad` 下执行，`Δσ` 仍用固定正余弦编码。第 6、7 组可在 300K 做同规模单变量比较。
+
+七组均沿用 `{e, h, Δσ}`、全空类速度正反推、六档步距和隐藏维 256。每组 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。各评估点均用 CFG 融合速度生成参考，采样 250 步，CFG 1.0 / 1.5 各评 50K。
+
+- **B 规模（第 1–5 组）**在 300K 两档 FID 分别严格低于 30.86 和 9.73 时，才从自身检查点续训至 500K 并再次评估，恢复时复核门控。
+- **L 规模（第 6、7 组）**仅在 300K 评估。两档 FID/IS 均有效后结束，不设 FID 阈值，不续训 500K。恢复时只补齐 300K 阶段。
+- 按用户要求，[12 月 22 日启动表](../../scripts/_run_times/2026_12_22/commands.md)末尾另附一张独立表格，列出当前在跑但已对论文主线无新增价值的可停止 L 规模实验清单以便腾卡。
+
 ## B 规模极简三输入矫正器的 MSE 分数回归与无对齐消融（2026-12-21）
 
 在 [12 月 19 日 B 规模 `{e, h, Δσ}` KL 母版](../../scripts/_run_times/2026_12_19/commands.md)上补两组 4 卡实验（共 8 卡），检验用 MSE 替换 KL 后显式目标收益能否保留，以及去掉显式对齐后纯矫正器能保留多少收益。发射表见 [12 月 21 日启动表](../../scripts/_run_times/2026_12_21/commands.md)。
@@ -9,7 +33,7 @@
 | 1 | `_ref_token_delta_sigma_align_mse` | `{e, h, Δσ}` | `align_loss_type: mse`、`align_lam: 0.005` |
 | 2 | `_ref_token_delta_sigma_no_align` | `{e, h, Δσ}` | `align_lam: 0.0` |
 
-- **MSE 分数回归**按 token 计算原始路由分数的平方 L2 距离 `mean_tokens(sum_experts((sg(s) + δ - s_clean)^2))`，与 softmax 温度无关。权重 `0.005` 按 KL 母版（权重 `5e-4`，温度 `0.07`）做梯度范数标定。`align_detach_base: true` 使对齐梯度仅更新矫正器。`align_loss_type` 默认 `kl`，另支持 `mse` 与 `hard_ce`，`dual_teacher` 和 `projector` 仅支持 `kl`。
+- **MSE 分数回归**按 token 计算原始路由分数的平方 L2 距离 `mean_tokens(sum_experts((sg(s) + δ - s_clean)^2))`，与 softmax 温度无关。权重 `0.005` 按 KL 母版（权重 `5e-4`，温度 `0.07`）做梯度范数标定。`align_detach_base: true` 使对齐梯度仅更新矫正器。`align_loss_type` 默认 `kl`，另支持 `mse`、`centered_mse`、`centered_l1`（12 月 22 日新增）与 `hard_ce`，`dual_teacher` 和 `projector` 仅支持 `kl`。
 - **纯矫正器对照**保留 Flow Matching 与学生路由对比损失。干净图教师仍提供各噪声桶的 KL 和路由一致率诊断（Tab. 2/5），显式对齐梯度为零。
 
 两组均沿用全空类速度正反推（`s1_null + drop1p0 + ref_vel_no_corr`）、`reference_time_mode: delta_sigma`、`hidden_dim: 256` 和 `skip_intervals: [1, 4, 5, 10, 20, 50]`。每组 4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 与 500K 均用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 / 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K，恢复时复核。

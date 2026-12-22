@@ -3,293 +3,198 @@
 ## Project Overview
 ProMoE-Plus implements ProMoE, a Mixture-of-Experts framework for scaling Diffusion Transformers on ImageNet class-conditional generation. The core routing design combines conditional routing for cond/uncond token separation with prototypical routing through learnable cluster centers, plus routing contrastive guidance for expert specialization.
 
+The current research focus is **ProMoE-TC routing correction** (`corr_router`)
+with clean-state routing supervision (`clean_route`). The December experiments
+isolate the reference signal, corrector inputs, gradient paths and alignment loss.
+See [current experiments and evaluation rules](#current-research-scope-and-storage-policy)
+and the [design roadmap](doc/roadmap/design-todo.md).
+
+- For an experiment definition, follow [Adding or Rerunning Experiments](#adding-or-rerunning-experiments).
+  Preparing a definition ends with validation and documentation. Launch jobs only when requested.
+- For an existing run, trace its row in `scripts/_run_times/<date>/commands.md`
+  through the dated wrapper, family script and YAML. Check the shared pipeline
+  for the actual stop and resume rules. A table row alone says nothing about run status.
+- For local checks, start with the focused [tests](#testing-guidelines) under `test/`.
+  For server work, see the [runbook](doc/guides/ProMoE-REPA.md) and
+  [tmux rules](#workflow-rules). Preserve existing checkpoints and user changes.
+
 ## Project Structure & Module Organization
-Core entrypoints are at repository root:
 
-- `train.py`: baseline and non-REPA training (DiT, TCDiT, ECDiT, DiffMoE, ProMoE, hierarchical, expert-choice/batch-choice, structured-batch, proto-t, anchor, proto-choice, load-balance-contrastive, DAG-fuse, shared-expert DAG-fuse, adaptive-depth, loss-free, first-order denoising-regret routing, label-smoothing regularization, noise-expert, and expert-contrastive, and regularizer-combination (`regcombo`) variants).
-- `train_with_repa.py`: REPA-enabled training (REPA / REPA-Shared / REPA-Cond / REPA-DYNA / REPA-DYNA-SELECT / REPA-DYNA-SCALE / REPA-DYNA-ONLY / REPA-Router / REPA-Router-Contra / REPA-Routed / REPA-Double-Share / heterogeneous-expert REPA-DYNA), including teacher-feature alignment loss.
-- `train_with_MoS_repa.py`: MoS-REPA, MoS-Naive / Naive-Choice, separate-projector / per-block / blockwise / fused / multi-align, Teacher-Affinity Routing, shared-routed spectral responsibility, teacher-conditioned expert geometry, first-order denoising-regret routing, and both standard-REPA + MoS cross-alignment training with teacher-block routing and per-block REPA projectors.
-- `train_with_mae.py`: MAE/group-alignment training for `group_align` and `group_align_proj` variants.
-- `sample.py`: sampling/inference entrypoint. It merges model registries from `train.py`, `train_with_repa.py`, `train_with_MoS_repa.py`, and `train_with_mae.py`, so one script can sample all registered families.
+Root-level training scripts own the model registries. `sample.py` merges all
+four registries for inference.
 
-Shared defaults and helpers:
+| Entry point | Scope |
+|---|---|
+| `train.py` | ProMoE-TC, including `ProMoE_TC_{B,L,XL}_clean_route_corr_router`, standalone B teacher and corrector models, ProMoE-EC, DiT and DiffMoE |
+| `train_with_repa.py` | REPA, shared, conditional, dynamic and router variants |
+| `train_with_MoS_repa.py` | MoS-REPA, teacher-block routing, multi-align and cross-alignment variants |
+| `train_with_mae.py` | MAE `group_align` and `group_align_proj` |
 
-- `config.py`: global defaults (`cfg`) and model templates (`DiT_*_config`, `DiffMoE_*`, etc.).
-- `utils.py`: `deep_update`, `find_free_port`, VAE caching/loading (`load_vae`), `TrainingMonitor`, CLI list parsers, and Inception utilities.
-- `scripts/check_output_dir.py`: output-directory collision guard for new or rerun experiments.
-- `scripts/template.sh`: required base pattern for new train + sample + eval experiment wrappers.
-- `doc/guides/ProMoE-REPA.md`: repo-level server operations runbook and legacy REPA / MoS-REPA quick reference.
-
-Main code layout:
-
+- `config.py` defines `cfg` and the `DiT_*_config` templates. `utils.py` provides
+  `deep_update`, `load_vae`, `TrainingMonitor` and common CLI helpers.
+- `latent_ram_cache.py` manages cached input latents. `hw_monitor.py` measures
+  throughput, MFU and step timings. `sample_expert_load.py` records conditional
+  routing counts during sampling.
 - `models/`: architecture implementations; keep the `models_*.py` naming convention.
+- `models/models_ProMoE_TC_corr_router.py` builds references and applies the corrector. `models/models_ProMoE_TC_clean_route.py` defines the teacher targets and losses. `models/models_ProMoE_TC_clean_route_corr_router.py` combines them.
+- `models/auxiliary_loss.py` controls auxiliary gradients. `models/moe_grouped_gemm.py` dispatches expert computation and `models/triton_grouped_gemm.py` provides the Triton backend.
 - `model.py`: root-level reference file that is not imported by the main training/sampling entrypoints; project model implementations live under `models/`.
 - `repa/`: REPA helper package used by `train_with_repa.py` and `train_with_MoS_repa.py` (`encoder.py`, `loss.py`).
 - `preprocess/`: VAE latent preprocessing, parquet-direct latent encoding, ImageNet preparation helpers, and shared cache files such as `preprocess/image_paths_cache.txt` and `preprocess/latent_paths_cache.txt`.
 - `evaluation/`: OpenAI-style evaluation pipeline (`run_eval.py`, `evaluator.py`, `download_ref_batches.py`).
-- `analyses/`: analysis entry scripts live directly under this directory. Current entrypoints include the t-SNE, REPA-DYNA heatmap, FLOPs, MoS-routing, denoising-regret, routing-equivariance, timestep-utility, compute-exchange, phase-default, expert-update-budget, learning-credit-balance, DINO-neighborhood, affinity-responsibility, CFG-route-inversion, and expert-function-consistency probes listed in `analyses/README.md`. Reusable helpers live under `analyses/t_SNE/`, `analyses/heatmap/`, `analyses/flops/`, `analyses/mos_routing/`, `analyses/denoising_regret/`, `analyses/routing_translation/`, `analyses/timestep_utility/`, `analyses/routing_metric/`, `analyses/phase_default/`, `analyses/expert_update_budget/`, and `analyses/dino_utility_neighborhood/`; `analyses/README.md` should remain a brief directory-level overview only, while detailed usage belongs in per-entry Markdown files that share the same basename as each entry `.py`.
-- `scripts/repa/`: REPA-B / REPA-Shared-B / REPA-Cond-B helpers plus router / routed / double-share, cross-alignment, and L/XL scale-up train + sample + eval wrappers.
-- `scripts/MoS_repa/`: MoS-REPA, naive / naive-choice, per-block / blockwise / fused, multi-align, Teacher-Affinity Routing, shared-routed spectral responsibility, teacher-conditioned expert geometry, first-order denoising-regret routing, cross-alignment, and B/L/XL block-range sweep wrappers following `scripts/template.sh`.
-- `scripts/hierar/`: B-scale hierarchical + heterogeneous-expert train + infer/eval wrappers.
-- `scripts/dynamic_repa/`: REPA-DYNA-B, REPA-DYNA-SELECT-B, REPA-DYNA-SCALE-B, and REPA-DYNA-ONLY-B train + sample + eval pipelines (including select-ratio variants r25/r75).
-- `scripts/mae_align/`: group-align and group-align-proj train + sample + eval wrappers.
-- `scripts/noise_expert/`: noise-expert, proj, EMA-on-shared, and EMA-on-noise train + sample + eval wrappers.
-- `scripts/expert_contra/`: expert-contrastive output/param train + sample + eval wrappers, including B4 ablations.
-- `scripts/expert_choice/`: expert-choice batch-choice (`EC_BC`) train + sample + eval wrappers.
-- `scripts/structured_batch/`: token-choice and expert-choice structured-batch train + sample + eval wrappers.
-- `scripts/proto_t/`: token-choice and expert-choice proto-t direct/residual train + sample + eval wrappers.
-- `scripts/anchor/`: anchor-routing and anchor-replace train + sample + eval wrappers.
-- `scripts/proto_choice/`: contrastive proto-choice ratio sweep train + sample + eval wrappers.
-- `scripts/lbcontra/`: load-balance-aware routing-contrastive reweight/logit-adjust/balance-term/soft-only train + sample + eval wrappers.
-- `scripts/dagfuse/`: DAG-MoE shared/conditional fusion train + sample + eval wrappers.
-- `scripts/dagfuse_shared/`: shared-expert augmentation wrappers (`dense`, `densenet`, `sharedroute`, and region attach/mechanism sweeps).
-- `scripts/adepth/`: adaptive routed-FFN depth fixed-quota train + sample + eval wrappers.
-- `scripts/image_shared/`: independent base-TC image-expert ablations: replace the shared branch for all images, or retain the shared branch and add conditional-only image experts. Both use cross-attention pooling and image routing contrastive guidance.
-- `scripts/lossfree/`: loss-free balancing-bias train + sample + eval wrappers.
-- `scripts/lsreg/`: routing-contrastive label-smoothing and diagonal-correction sweeps.
-- `scripts/capacity_combo/`: capacity-aware H/R/O/P expert-responsibility study. Only the
-  `HROP` arm was launched; it failed the 300K gate. The nine never-launched arms (`H`,
-  `HO`, `HP`, `HR`, `HOP`, `HRO`, `HRP`, `HO_norm`, `HROP_norm`) and the old queue were
-  deleted on 2026-09-14 pending a redesign. The retained directory contains only the
-  `HROP` wrapper, its evaluation helper, and the `hrop_gate_then_q0p4.sh` supervisor.
-- `scripts/dino_route/`: DINO-assisted load-aware routing experiments and shuffled controls.
-- `scripts/phase_metric/`: phase-conditioned routing-metric experiments and controls.
-- `scripts/fdrr/`: teacher-free first-order denoising-regret routing and its control.
-- `scripts/regcombo/`: the 2026-10-03 regularizer-combination study (`ProMoE_TC_B_regcombo`): global center + LS-Reg + expert parameter or output repulsion arms, LS-Reg with global counts, and output repulsion with global pooling.
-- `scripts/_run_times/`: dated launch wrappers; each date directory carries a maintained `commands.md` launch table and adjacent `*-describe.txt` experiment notes. `commands.csv` is a separate optional export.
-- `command-tables/`: CSV template assets for run-time command tables.
+- `analyses/` contains top-level entrypoints. Keep shared logic in subpackages,
+  [analyses/README.md](analyses/README.md) brief and detailed usage beside
+  each script in `analyses/<basename>.md`.
+- `scripts/clean_route/` holds standalone teacher and schedule experiments.
+  `scripts/corr_router/` holds the correction-router and combination scripts.
+  Each family under `scripts/` has its own wrappers. The dated launchers in
+  `scripts/_run_times/` select GPUs and call those wrappers.
+- For earlier families, start from the corresponding dated `commands.md`,
+  its adjacent `*-describe.txt` files and the model registry. Examples include
+  `scripts/repa/`, `scripts/MoS_repa/`, `scripts/dynamic_repa/`,
+  `scripts/mae_align/`, `scripts/image_shared/` and `scripts/regcombo/`.
+- `scripts/capacity_combo/` retains only the `HROP` wrapper, evaluation helper
+  and `hrop_gate_then_q0p4.sh`. The nine unlaunched arms (`H`, `HO`, `HP`,
+  `HR`, `HOP`, `HRO`, `HRP`, `HO_norm`, `HROP_norm`) and old queue were
+  deleted on 2026-09-14. See [earlier studies and exceptions](#earlier-studies-and-exceptions).
+- `command-tables/` contains the optional CSV export template.
 - `collapse_smoking_test/`, `collapse_smoking_test_10k/`: crash-diagnosis smoke configs, logs, summaries, and rerun helpers for cross-alignment stability work.
 - `tb_smoke_200/`, `tb_smoke_500/`: TensorBoard/`TrainingMonitor` smoke harnesses for selected cross-alignment configs.
 - `research_on_expert_learning_signal_balance/`: retained research note and the shared `git_provenance.py` utility. The former credit-rate continuation implementation, configs, launchers, and tests were removed; do not treat archived continuation outputs as experiments or paper evidence.
 - `REPA/` (uppercase): separate upstream-style subproject with its own docs and `AGENTS.md`.
 - `ProMoE-Plus-Paper/`: separate gitignored paper subproject (nested Git repository); ignore and treat as out of scope unless explicitly requested.
 
-Top-level wrappers:
+- `bash scripts/run_backfill_dec_expert_load_4gpu.sh --dry-run` previews the December
+  3–13 sampling statistics queue without claiming GPUs.
+- [doc/README.md](doc/README.md) indexes the guides, roadmap and archives.
+  `ablation-conclusions-knowledge-base.md` is a dated snapshot. Check results
+  against the matching scale, checkpoint, CFG and evaluator output.
+  `_previous_results/`, `doc/archive/` and `plans/` are historical references.
+- `.agents/skills/` holds the Codex experiment workflows, `check` and
+  `check-cc` for change reviews, `inspect` and `inspect-cc` for repository
+  audits, `clear-ml-writing` for manuscripts and `ppt-master` for presentations.
+  Keep corresponding workflows in `.claude/skills/` in sync when editing
+  shared conventions. `.codex/skills/` holds the separate `init` and `clear`
+  helpers.
 
-- `scripts/run_all_infer_eval_500K.sh`: batch sample+eval for multiple configs at 500K.
-- `scripts/eval_B_hetero_expert.sh`, `scripts/eval_B_hetero_expert_NoPenalty.sh`: eval-only wrappers.
-
-Companion documentation:
-
-- `doc/README.md`: categorized index of `doc/` (`guides/`, `roadmap/`, `analysis/`, `templates/`, `archive/`).
-- `doc/guides/ProMoE-REPA.md`: GPU-server runbook, env setup, resume, acceleration, and legacy REPA / MoS-REPA reference.
-- `analyses/README.md`: analysis entrypoint overview; keep per-script usage in matching `analyses/<basename>.md` files.
-- `plans/`: implementation plans for standard REPA and MoS cross-alignment variants.
-- `doc/archive/contrastive-label-smoothing.md`: archived LS-Reg design, experiment matrix, and evaluation discipline.
-- `doc/archive/load-balance-design.md`: archived explicit load-balance intervention design notes (reference only).
-- `.claude/skills/`: project-local workflow descriptions for inspect/check/new-experiment/rerun-experiment/command-table/describe-experiment helpers; useful as procedural reference even when not running Claude slash commands.
-- `.agents/skills/`: active Codex workflow definitions. For Codex experiment work, use `command-table`, `describe-experiment`, `new-experiment`, and `rerun-experiment` from this directory rather than translating Claude slash-command mechanics literally.
-- `.codex/skills/`: project-local Codex helper skills.
-- `doc/archive/implementation-plan.md`: archived Chinese draft plan for a future attention-weighted same-expert same-image alignment family; reference only, not current code.
-- `_previous_results/`: archived experiment result tables and renders. They are reference data only; no current queue or training script reads them.
-
-Outputs follow:
-
-`outputs/<model_name>/<config_stem>/`
-
-with:
+The default output layout is `outputs/<model_name>/<config_stem>/`.
+A top-level `output_dir` overrides only the root. The config basename
+determines `custom_cfg_name`.
 
 - `checkpoints/ckpt_step_*.pth`
 - `training.log`, `sample.log`
 - `tensorboard/`
 - `sample/step<step>/img<...>/images`
+- `sample/step<step>/img<...>/images_eval_openai.txt` and, when recorded, `expert_load_stats.npz` and `expert_load_summary.json` alongside `images/`
 - `sample/step<step>/<analysis_name>/` for analysis artifacts such as `flops_eval/` and t-SNE outputs
 
 ## Current Research Scope and Storage Policy
 
-**Six teacher/corrector mechanism experiments (2026-11-02, user-confirmed).**
-Definitions are in `scripts/_run_times/2026_11_02/commands.md`; none are launched
-by the implementation workflow. All are B-scale, fresh, four-GPU automatic
-allocation, global batch 256, seed 0, lr 1e-4, workers 16. The user requires
-300K -> CFG 1.0/1.5 evaluation (50K each) -> canonical FID gate -> resume the
-same run to 500K -> evaluation. BOTH FIDs must be strictly lower than 30.86
-(CFG 1.0) and 9.73 (CFG 1.5). Equality or a worse FID stops normally at 300K;
-missing/invalid/ambiguous metrics are errors. Resuming must recheck the 300K
-gate before any later phase, including already-saved checkpoints. The eight B-scale
-October 31 arms use this same gate; L/XL always continue to 500K after valid
-300K evaluation because same-scale 300K baselines are unavailable. Other
-documented no-gate studies are unchanged.
-No distillation delay or warmup is included.
+### December routing experiments
 
-1. `B_clean_route_dual_teacher`: no corrector. Real and estimated clean teachers
-   supervise raw student routing with KL weights 2.5e-4 each, temperature 0.07.
-   All conditional images receive a valid estimate; no reference dropout.
-   Teachers run at t=0 with raw routing, batched together without gradients.
-   Model `ProMoE_TC_B_clean_route_dual_teacher` has training reference inputs
-   (`CORR_REFERENCE_MODELS`) but no sampling corrector (`CORR_ROUTER_MODELS`).
-2. `B_clean_route_student_ratio0_align_projector`: real-clean teacher only;
-   training-only MLP + Sigmoid, then the existing temperature softmax, before
-   student KL (5e-4). Raw student scores still select and weight experts and
-   define contrastive assignments. Projector hidden size 256; input differentiable.
-3. `B_clean_route_student_ratio0_token_corrector`: real-clean teacher only;
-   `d = MLP(sg(current_MoE_token), sg(raw_scores))`, hidden size 256 and zero
-   output initialization. Actual routing and KL both use differentiable `s+d`.
-   No estimated reference or reference dropout. Only MLP inputs are detached.
-4. `B_corr_router_current_ref`: corrector only, `reference_mode: current`.
-   Training uses one no-grad current-point prediction for each referenced image;
-   50% reference dropout is retained. Sampling first obtains a preliminary
-   CFG-fused current-point velocity, forms its clean estimate, then reruns the
-   conditional prediction at the same x,t. Unconditional prediction is reused:
-   two forwards per step at CFG 1.0, three at CFG 1.5. Gaps are drawn for RNG
-   parity but ignored. `corr_reference_velocity: cfg` is required for this sampler.
-5. `B_estimated_route_student_corr_router`: combo `teacher_input: estimated`.
-   Estimate clean latents for ALL conditional images. Only the student's
-   reference uses the original 50% dropout (and sigma_ref=1 when absent);
-   the teacher always gets an unmasked estimate at t=0, routes uncorrected,
-   and supervises s+d with KL 5e-4. Dropped-reference images still receive KL.
-   FM targets, student contrastive, previous-step sampling and other settings
-   remain the parent's. Reference-generation work increases, teacher count does not.
-6. `B_clean_route_student_ratio0_corr_router_kl_detach_base`: combo-only
-   `align_detach_base: True`, KL on `sg(s)+d`, actual routing/FM on `s+d`.
-   This is symmetric to the October 31 `align_detach_correction` arm; flags
-   are mutually exclusive. Only the local direct KL-to-raw-score gradient
-   stops, not FM, contrastive, or all indirect gradients from later layers.
+The [2026-12-13](scripts/_run_times/2026_12_13/commands.md) and
+[2026-12-16](scripts/_run_times/2026_12_16/commands.md) batches vary the teacher
+input and the classes used to generate the student's reference. The
+[2026-12-17](scripts/_run_times/2026_12_17/commands.md) batch varies the
+corrector inputs. Keep same-run resumes in their original output directories.
 
-The original combo defaults remain `teacher_input: clean`,
-`align_detach_base: False`; reference mode defaults to `previous`. Experiments
-4-6 explicitly sample with CFG-fused reference velocity; 1-3 have no external
-sampling reference. All teachers share current model weights and use no-grad
-targets. The three new classes are registered in train.py and merged by sample.py.
+The [2026-12-19 B/L controls](scripts/_run_times/2026_12_19/commands.md) use
+`ProMoE_TC_{B,L}_clean_route_corr_router` with a real clean teacher at `t=0`,
+`align_detach_base: true` and KL weight `0.0005` at temperature `0.07` from step 0.
+Both scales compare `ref_token_only` (`e, h`) with `ref_token_delta_sigma`
+(`e, h, Δσ`). The latter is the parent for the December 21 and 22 ablations.
 
-**Current user-confirmed experiment list (2026-10-31; still being extended).**
-The user reopened the complete `B_clean_route_student_ratio0_corr_router_cfg_ref`
-method for scale-up and ablations. Keep the maintained list in
-[`doc/roadmap/design-todo.md`](doc/roadmap/design-todo.md), under its 2026-10-31 section.
-L and XL are required scale-up runs using the current B method/training
-hyperparameters, with standard backbone dimensions for each scale and no
-distillation delay or warmup. Delay-at-100K and warmup-to-200K ablations belong
-to the **B-scale complete clean-route + corr_router model**, with final KL
-coefficient 5e-4. The existing standalone clean-route schedule runs do not
-substitute for those combination ablations. KL coefficient ablations also use
-the complete B model: vary only `clean_route_config.align_lam`, with
-`align_start_step: 0` and `align_warmup_steps: 0` throughout the coefficient
-sweep. Time scheduling and coefficient magnitude are separate factors.
-The three new coefficient values are 1e-4, 1e-3, and 5e-3; reuse the existing
-5e-4 complete-method control and the zero-KL corr_router control. Three further
-B-scale complete-model ablations are confirmed: mask the corrector's reference
-image embedding; mask only its raw cosine-score input while retaining
-raw-plus-correction routing; and detach the current layer's correction only
-inside the student KL scores. These three train fresh with fixed 5e-4 from
-step 0 and no delay/warmup. Input masks apply consistently in training and
-inference. The gradient ablation still aligns the corrected student
-distribution: `base_scores + correction.detach()` in KL, versus differentiable
-`base_scores + correction` in actual routing and the FM path. It removes only
-the local KL-to-correction direct gradient, not all possible downstream KL
-effects through the network. The confirmed list has ten new runs: L, XL,
-B delay, B warmup, three B coefficients, and these three mechanism ablations.
-All correction-router evaluation uses CFG-fused reference velocity. This list
-is implemented in `scripts/_run_times/2026_10_31/commands.md`: ten independent
-four-GPU launch definitions, not running jobs. Each trains fresh to 300K and
-evaluates CFG 1.0/1.5 with 50K samples each. The eight B-scale arms resume
-their own weights to 500K and evaluate again only when BOTH 300K FIDs are
-strictly below 30.86 (CFG 1.0) and 9.73 (CFG 1.5); equality or worse stops
-normally. Their gate rejects missing/invalid/ambiguous results and is rechecked
-before every later phase, including already-saved checkpoints. L/XL have no
-300K performance gate: the user requires both to continue to 500K regardless
-of their valid 300K FIDs, because same-scale 300K baselines are unavailable.
-Missing/invalid evaluator metrics remain errors for every arm.
-The input flags are `corr_router_config.use_reference_embedding` and
-`use_score_input` (both default True). The KL flag is combination-only
-`clean_route_config.align_detach_correction` (default False). The masked
-projections remain in the graph with zero weight gradients for DDP; their
-parameters and checkpoint keys remain present. The full reference embedding,
-including position information, is masked. L/XL combinations are registered
-as `ProMoE_TC_L_clean_route_corr_router` and
-`ProMoE_TC_XL_clean_route_corr_router`; diagnostics cover all 14 XL MoE blocks.
+- `s1_null + drop1p0 + ref_vel_no_corr` uses null-class velocity for both
+  rollback (`previous_state_null_class: true`) and clean estimation
+  (`reference_dropout_mode: null_class`, `no_reference_prob: 1.0`).
+  Non-endpoint conditional students receive an estimated reference.
+  `zero_reference_at_t1000: true` clears the student reference at the endpoint.
+  Both auxiliary passes use base routing under `no_grad`.
+- The corrector receives the reference patch embedding `e`, current MoE
+  token `h` and, for `reference_time_mode: delta_sigma`, a fixed sinusoidal
+  encoding of `1000 * max(sigma_ref - sigma, 0)`. It has width 256 and uses
+  `skip_intervals: [1, 4, 5, 10, 20, 50]`. Raw cosine scores `s` and condition
+  `c` are masked as inputs. Student Top-1 selection and gating still use `s + δ`.
+- The [2026-12-21 B controls](scripts/_run_times/2026_12_21/commands.md) use
+  raw-score MSE (`align_mse`, weight `0.005`) or `no_align` (weight `0.0`).
+  Zero weight keeps flow matching (FM), student routing contrastive loss
+  and clean-teacher diagnostics active.
 
-The active research line is the factorial combination of the four validated
-MoE mechanisms:
+### 2026-12-22 ablations
 
-- `H`: heterogeneous routed experts;
-- `R`: LS-Reg routing-load balancing;
-- `O`: expert-output representation regularization;
-- `P`: expert-parameter regularization.
+The [launch table](scripts/_run_times/2026_12_22/commands.md) lists five B
+runs and two L runs in priority order. All start fresh on four GPUs. Suffixes
+below follow `ref_token_delta_sigma_`. Omitted `detach_inputs` defaults to `true`.
 
-The validated combination design matrix is `H`, `HO`, `HP`, `HOP`, `HR`, `HRO`,
-`HRP`, and `HROP`. New training, sampling, or evaluation work should stay
-within this matrix unless the user explicitly reopens another direction. REPA
-and DINO are not the current main line; DINO may only return as a router/load/
-specialization signal, never as direct feature alignment.
+| Priority | Scale | Suffix | Direct comparison and change |
+|---|---|---|---|
+| 1 | B | `align_centered_mse` | December 21 `align_mse` with `align_loss_type: centered_mse`, still at `0.005` |
+| 2 | B | `align_centered_l1` | Row 1 with `align_loss_type: centered_l1` and gradient-calibrated `align_lam: 0.001` |
+| 3 | B | `align_lam0p005` | December 19 B KL weight ×10, giving `0.005` |
+| 4 | B | `align_lam0p00005` | December 19 B KL weight ÷10, giving `0.00005` |
+| 5 | B | `no_align_no_input_detach` | December 21 `no_align` with `detach_inputs: false` |
+| 6 | L | `no_align` | December 19 L with `align_lam: 0.0`, default input detach and a 300K-only schedule |
+| 7 | L | `no_align_no_input_detach` | Row 6 with only `detach_inputs: false` |
 
-**Redesigned combination study (2026-10-03, user decision).** The user reopened
-the combination work with a new design that replaces the H/R/O/P matrix:
-global routing-contrastive class centers are on in every combination arm, the
-heterogeneous experts (`H`) are deferred to the end, and the remaining modules
-are combined in pairs before stacking more, in the priority LS-Reg > expert
-parameter regularization > expert output regularization. The first batch
-(`scripts/_run_times/2026_10_03/`, model `ProMoE_TC_B_regcombo`) has two
-four-arm groups on 2 GPUs each -- LS-Reg + parameter repulsion and LS-Reg +
-output repulsion -- where each group holds one anchor with its single-module
-coefficients and three arms sweeping the L2 temperature only; plus two separate
-studies of the global mechanism, LS-Reg with global counts (2 GPUs, like
-`lsreg_diag_idea1_s0p05`) and output repulsion with global pooling (4 GPUs, like
-`expert_contra_output`). By the user's decision every run of this batch is
-evaluated at 300K and 500K without a 300K stop, the 2-GPU arms are compared with
-each other rather than with the 4-GPU baseline, and no multi-seed repeat is run.
+Rows 3 and 4 change only `clean_route_config.align_lam`. With the December 21
+`no_align` and December 19 KL controls the four weights are `0`, `0.00005`,
+`0.0005` and `0.005`. Row 3 uses KL and row 1 uses centered MSE at the same
+coefficient.
 
-As of 2026-09-14, only the `HROP` combination was actually launched. Its 300K
-CFG 1.0/1.5 FIDs were `31.19`/`10.07`; it was abandoned before 500K. These
-also fail the canonical Base gate (`30.86`/`9.73`). The other nine planned
-combination arms were never launched and their configs, wrappers, descriptions,
-and queue supervisor were deleted pending a redesigned study. Do not recreate
-or schedule those arms from the historical design notes without an explicit
-redesign decision.
+Compare rows 6 and 7 at 300K to isolate input detach on L. Row 6 matches
+the December 21 B `ref_token_delta_sigma_no_align` settings for the corrector
+and alignment. Row 7 matches row 5. Both L runs use the 300K-only schedule
+below, including on resume.
 
-Adaptive-depth (`scripts/adepth/`) is a separate historical exploration, not
-part of the H/R/O/P factorial study. Its repeated application of the same
-MLP is not evidence of meaningful additional reasoning. New adaptive-depth
-variants require the user to reopen this direction explicitly. An already-running
-adaptive-depth job must still reach its declared 300K evaluation boundary before the 300K FID gate is
-applied; do not stop it early from an intermediate loss or checkpoint.
+Rows 5 and 7 allow FM gradients through `δ` into `x_embedder` via `e` and
+earlier DiT blocks via `h` (a KL-enabled `no_input_detach` ablation is deferred
+until the optimal B-scale alignment weight is chosen). By explicit user request,
+`scripts/_run_times/2026_12_22/commands.md` appends a second standalone Markdown
+table listing currently running L-scale experiments that can be stopped to free
+GPUs.
 
-The canonical ProMoE-TC B baseline is fixed (user rule, 2026-09-21): at 300K,
-FID/IS are `30.86 / 48.35` for CFG 1.0 and `9.73 / 121.25` for CFG 1.5;
-at 500K, they are `24.44 / 60.38` and `6.39 / 154.21`, respectively. The
-separately trained "fresh routing baseline" is void and must not be used for
-comparisons or gates. These B baselines do not apply to L/XL. The
+### Evaluation and resume rules
+
+Fresh B/L runs use four GPUs and new XL runs default to eight. Preserve
+the declared GPU count on resume and the documented exceptions for older
+batches. Use `global_seed: 0`, `total_train_batch_size: 256`, `lr: 0.0001`
+and `img_num_workers: 16`. The December controls above use 250 sampling
+steps with `corr_reference_velocity: cfg`. Evaluate CFG 1.0 and 1.5 with
+50K images each at every requested checkpoint.
+
+| Experiment | Action after valid 300K FID and IS at both CFGs |
+|---|---|
+| B unless explicitly exempted | Continue to 500K only if CFG 1.0 FID < 30.86 **and** CFG 1.5 FID < 9.73. |
+| December 19 L `ref_token_only` and `ref_token_delta_sigma` | Continue only if CFG 1.0 FID < 14.29. Both family scripts set `CFG1_300K_FID_GATE_LIMIT="14.29"`. |
+| L `ref_token_delta_sigma_no_align` and `ref_token_delta_sigma_no_align_no_input_detach` | Stop at 300K. Keep `num_steps: 300001` and `step_list_for_sample: [300000]`. There is no FID threshold or 500K phase. |
+| Earlier L/XL runs with a 500K phase and no configured limit | Continue the same run to 500K and evaluate both CFGs again. |
+
+Use [the B pipeline](scripts/corr_router/_reference_dropout_train_sample_eval.sh)
+or [the L/XL pipeline](scripts/corr_router/_L_corr_router_train_sample_eval.sh)
+for these experiments. Both use [shared metric checks](scripts/_eval_metric_helpers.sh).
+Equality or worse at a threshold stops normally. Missing, invalid or ambiguous
+gate metrics are errors. Recheck 300K results before any later phase, even
+if a 500K checkpoint exists. On a 300K-only resume, finish incomplete
+evaluations even with `PROMOE_PIN_RESUME_CHECKPOINT=1`. Never infer success
+or failure from 50K/200K checkpoints, training loss or auxiliary loss alone.
+
+The canonical ProMoE-TC B baseline is fixed by the user (2026-09-21).
+
+| Checkpoint | CFG 1.0 FID / IS | CFG 1.5 FID / IS |
+|---|---|---|
+| 300K | 30.86 / 48.35 | 9.73 / 121.25 |
+| 500K | 24.44 / 60.38 | 6.39 / 154.21 |
+
+The separately trained "fresh routing baseline" is void. Never use it for
+comparisons or gates. B baselines apply only to B. The
 [ICLR 2026 conference paper, Table 3](https://proceedings.iclr.cc/paper_files/paper/2026/file/2847043899e1171183ceadf86bdbb280-Paper-Conference.pdf#page=7)
 reports Rectified Flow 500K FIDs (CFG 1.0 / 1.5) of `11.61 / 2.79` for L
-and `9.44 / 2.59` for XL. Table 3 does not give L/XL 300K baselines.
-Never use the 500K values as 300K thresholds.
+and `9.44 / 2.59` for XL. Never use the 500K values as 300K thresholds.
 
-L/XL require valid FID and IS at both CFG 1.0 and 1.5 at 300K. The two
-2026-12-19 L semantic scripts (`ref_token_only` and `ref_token_delta_sigma`)
-set `CFG1_300K_FID_GATE_LIMIT="14.29"` before sourcing the shared pipeline.
-They continue only when the 300K CFG 1.0 FID is strictly below 14.29.
-Recheck the gate before any later phase, including on resume with a saved
-500K checkpoint. CFG 1.5 has no performance threshold for L/XL. Legacy
-L/XL scripts leave the limit unset and continue after valid 300K evaluations.
+### Storage and reproducibility
 
-Every active combination experiment must be training-from-scratch with
-`global_seed: 0`, global batch `256`, learning rate `1e-4`, and
-`img_num_workers: 16`, using four GPUs (the 2026-10-03 `regcombo` batch above is
-the user-approved exception: 2 GPUs for its combination arms and the LS-Reg
-global-count run, and 300K + 500K evaluation without a gate). It must evaluate 300K at CFG 1.0 and
-1.5 with 50K samples. For B-scale candidates without a documented exception,
-both 300K FIDs must strictly beat the canonical Base gate (`30.86`/`9.73`)
-to continue to 500K. L/XL follow the scale-specific rules above.
-Do not infer success or failure from 50K/200K checkpoints, training loss, or
-an auxiliary loss alone.
-
-On 2026-10-26 the user explicitly selected `B_adepth_q0p3_p_only`,
-`B_clean_route_student_ratio0_corr_router`, and `B_corr_router` for continuation
-from their own 300K checkpoints to 500K, on four GPUs each. The two correction-router
-arms are approved exploratory exceptions to the 300K dual-CFG gate. Their configs
-under `configs/resume_500k/` intentionally retain the original YAML basenames and
-model names, so checkpoints and 500K evaluations stay in the original output buckets.
-These are same-run extensions, not fresh experiments or `_vN` reruns. The launchers
-require an existing checkpoint at or beyond 300K, select the greatest saved step up
-to 500K, and pin that step via `resume_checkpoint_step`; they must not start from scratch.
-
-On 2026-10-30 the user set today's three new training experiments
-(`B_clean_route_student_ratio0_align_delay100k`,
-`B_clean_route_student_ratio0_align_warmup200k`, and `B_top3`) to train from
-scratch to 300K, evaluate, resume their own weights to 500K, then evaluate again.
-Both checkpoints use CFG 1.0/1.5 with 50K samples per CFG on four GPUs. These
-three arms continue after a successful 300K evaluation without a FID threshold gate.
-
-The output bucket must be a real directory under `outputs/`; do not use
-soft-links for experiment results. `/home/dev` must not contain any
+The output bucket must be a real directory under `outputs/`. Never use
+symlinks for experiment results. `/home/dev` must not contain any
 `promoe*` directory. Research papers and source packages belong in the
 repository-level `literature/` directory. Keep only the checkpoints and
 analysis artifacts needed for reproducibility; regenerable PNG samples may be
@@ -305,54 +210,36 @@ under `/home/dev`, `/tmp`, or any other path outside the repository.
 Do not revive deleted continuation studies by loading a checkpoint from another
 experiment. Any future credit-redistribution or similar optimization study
 must be implemented as a fresh, step-0-controlled experiment with matched
-seeds, data order, optimizer settings, and the same 300K dual-CFG gate as the
-active H/R/O/P matrix.
+seeds, data order, optimizer settings, and the canonical B 300K dual-CFG gate.
+
+Use the [earlier studies and exceptions](#earlier-studies-and-exceptions)
+when working on historical runs. Keep deleted experiments retired. New
+adaptive-depth variants or a revival of the H/R/O/P matrix require an
+explicit user decision. DINO is limited to routing, load or specialization
+signals.
 
 ## Build, Test, and Development Commands
-Create training env:
 
-```bash
-conda create -n promoe_gemm python=3.10 -y
-conda activate promoe_gemm
-pip install -r requirements.txt
-```
+On a new GPU server, preview `bash scripts/setup_env.sh --dry-run`.
+`bash scripts/setup_env.sh` provisions `promoe_gemm` for training and sampling
+(Python 3.10, PyTorch 2.9.1) and `fid_eval` for evaluation (Python 3.9).
+Use `--train-only` or `--eval-only` to update a single environment. The
+[runbook](doc/guides/ProMoE-REPA.md) covers deployment paths and overrides.
 
-Run standard training:
+For a scheduled experiment, use the command in its dated `commands.md`.
+The examples below exercise individual entrypoints and older families.
+Direct Python commands bypass the wrapper's GPU claims, output checks
+and continuation gates.
+
+Use the entrypoint for the family you are working on. All training scripts
+and `sample.py` accept `--vae-path` for a local VAE. Both REPA training
+scripts also accept `--repa-enc-path` for local teacher weights.
 
 ```bash
 python train.py --config configs/004_ProMoE_L.yaml
-```
-
-Run REPA training (optional local teacher checkpoint):
-
-```bash
-python train_with_repa.py \
-  --config configs/004_ProMoE_B_repa.yaml \
-  --repa-enc-path /path/to/state_dict.pth
-```
-
-Run MoS-REPA training (optional local teacher checkpoint):
-
-```bash
-python train_with_MoS_repa.py \
-  --config configs/004_ProMoE_B_repa_MoS.yaml \
-  --repa-enc-path /path/to/state_dict.pth
-```
-
-Run MAE/group-alignment training:
-
-```bash
+python train_with_repa.py --config configs/004_ProMoE_B_repa.yaml
+python train_with_MoS_repa.py --config configs/004_ProMoE_B_repa_MoS.yaml
 python train_with_mae.py --config configs/004_ProMoE_B_mae_align.yaml
-```
-
-Optional local VAE path (skips auto-download/cache in train/sample):
-
-```bash
-python train.py --config configs/004_ProMoE_B.yaml --vae-path /path/to/sd-vae-ft-mse
-python train_with_repa.py --config configs/004_ProMoE_B_repa.yaml --vae-path /path/to/sd-vae-ft-mse
-python train_with_MoS_repa.py --config configs/004_ProMoE_B_repa_MoS.yaml --vae-path /path/to/sd-vae-ft-mse
-python train_with_mae.py --config configs/004_ProMoE_B_mae_align.yaml --vae-path /path/to/sd-vae-ft-mse
-python sample.py --config configs/004_ProMoE_B_repa.yaml --vae-path /path/to/sd-vae-ft-mse
 ```
 
 Precompute VAE latents:
@@ -389,136 +276,53 @@ python analyses/run_mos_routing_analysis.py \
   --ckpt outputs/ProMoE_TC_REPA_MoS_Naive_Choice_B/004_ProMoE_B_repa_MoS_naive_choice_b3_5/checkpoints/ckpt_step_500000.pth
 ```
 
-Common wrappers:
-
-```bash
-bash scripts/repa/train_repa_B.sh
-bash scripts/repa/train_repa_shared_B.sh
-bash scripts/repa/train_repa_cond_B.sh
-
-bash scripts/repa/sample_and_eval_repa_B.sh
-bash scripts/repa/sample_and_eval_repa_shared_B.sh
-bash scripts/repa/sample_and_eval_repa_cond_B.sh
-bash scripts/repa/run_B_repa_cross_global_pre_train_sample_eval.sh
-bash scripts/repa/run_B_repa_cross_global_block_train_sample_eval.sh
-bash scripts/repa/run_B_repa_cross_expert_local_train_sample_eval.sh
-bash scripts/repa/run_B_repa_cross_proto_train_sample_eval.sh
-bash scripts/repa/run_B_repa_router_train_sample_eval.sh
-bash scripts/repa/run_B_repa_router_contra_train_sample_eval.sh
-bash scripts/repa/run_B_repa_routed_train_sample_eval.sh
-bash scripts/repa/run_B_repa_double_share_train_sample_eval.sh
-
-bash scripts/MoS_repa/run_B_repa_mos_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_naive_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_naive_choice_b3_5_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_naive_choice_sep_b3_5_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_choice_per_block_b3_5_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_naive_choice_blockwise_b3_5_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_naive_choice_b3_5_fused_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_multi_align_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_multi_align_no_dynamic_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_cross_global_pre_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_cross_global_block_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_cross_expert_local_train_sample_eval.sh
-bash scripts/MoS_repa/run_B_repa_mos_cross_proto_train_sample_eval.sh
-
-bash scripts/dynamic_repa/run_B_repa_dyna_train_sample_eval.sh
-bash scripts/dynamic_repa/run_B_repa_dyna_select_train_sample_eval.sh
-bash scripts/dynamic_repa/run_B_repa_dyna_select_r25_train_sample_eval.sh
-bash scripts/dynamic_repa/run_B_repa_dyna_select_r75_train_sample_eval.sh
-bash scripts/dynamic_repa/run_B_repa_dyna_scale_train_sample_eval.sh
-bash scripts/dynamic_repa/run_B_repa_dyna_only_train_sample_eval.sh
-
-bash scripts/hierar/run_B_hierar_train.sh
-bash scripts/hierar/run_B_hierar_infer_eval.sh
-bash scripts/hierar/run_B_hetero_expert_train.sh
-bash scripts/hierar/run_B_hetero_expert_infer_eval.sh
-bash scripts/hierar/run_B_hetero_expert_NoPenalty_train.sh
-bash scripts/hierar/run_B_hetero_expert_NoPenalty_infer_eval.sh
-bash scripts/hierar/run_B_hetero_expert_repa_dyna_train_sample_eval.sh
-
-bash scripts/mae_align/run_B_mae_align_train_sample_eval.sh
-bash scripts/mae_align/run_B_mae_align_proj_train_sample_eval.sh
-bash scripts/noise_expert/run_B_noise_expert_train_sample_eval.sh
-bash scripts/noise_expert/run_B_noise_expert_proj_train_sample_eval.sh
-bash scripts/noise_expert/run_B_noise_expert_ema_on_shared_train_sample_eval.sh
-bash scripts/noise_expert/run_B_noise_expert_ema_on_noise_train_sample_eval.sh
-bash scripts/expert_choice/run_B_ec_bc_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_output_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_output_b4_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_param_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_param_b4_train_sample_eval.sh
-bash scripts/structured_batch/run_B_tc_structbatch_train_sample_eval.sh
-bash scripts/structured_batch/run_B_ec_bc_structbatch_train_sample_eval.sh
-bash scripts/proto_t/run_B_tc_proto_t_direct_v2_train_sample_eval.sh
-bash scripts/proto_t/run_B_tc_proto_t_residual_v2_train_sample_eval.sh
-bash scripts/proto_t/run_B_ec_bc_proto_t_direct_v2_train_sample_eval.sh
-bash scripts/proto_t/run_B_ec_bc_proto_t_residual_v2_train_sample_eval.sh
-bash scripts/anchor/run_B_anchor_routing_train_sample_eval.sh
-bash scripts/anchor/run_B_anchor_replace_train_sample_eval.sh
-bash scripts/proto_choice/run_B_proto_choice_083_train_sample_eval.sh
-bash scripts/proto_choice/run_B_proto_choice_125_train_sample_eval.sh
-
-bash scripts/lbcontra/run_B_lbcontra_reweight_b0p25_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_reweight_b0p5_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_reweight_b1_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_reweight_b2_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_logitadj_t0p5_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_logitadj_t1_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_logitadj_t2_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_logitadj_t4_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_balance_l0p001_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_balance_l0p01_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_balance_l0p1_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_balance_l1_train_sample_eval.sh
-bash scripts/lbcontra/run_B_lbcontra_soft_only_train_sample_eval.sh
-bash scripts/dagfuse/run_B_dagfuse_condfromshared_train_sample_eval.sh
-bash scripts/dagfuse/run_B_dagfuse_sharedfromcond_train_sample_eval.sh
-bash scripts/dagfuse/run_B_dagfuse_bidirectional_train_sample_eval.sh
-bash scripts/dagfuse_shared/run_B_dagfuse_dense_all_train_sample_eval.sh
-bash scripts/dagfuse_shared/run_B_dagfuse_densenet_all_train_sample_eval.sh
-bash scripts/dagfuse_shared/run_B_dagfuse_sharedroute_all_top1_train_sample_eval.sh
-bash scripts/dagfuse_shared/run_B_dagfuse_region_shared_all_dag_train_sample_eval.sh
-bash scripts/adepth/run_B_adepth_q0p1_train_sample_eval.sh
-bash scripts/adepth/run_B_adepth_q0p2_train_sample_eval.sh
-bash scripts/adepth/run_B_adepth_q0p3_train_sample_eval.sh
-bash scripts/adepth/run_B_adepth_q0p4_train_sample_eval.sh
-bash scripts/lossfree/run_B_lossfree_u1e2_train_sample_eval.sh
-bash scripts/lossfree/run_B_lossfree_u1e3_train_sample_eval.sh
-bash scripts/lossfree/run_B_lossfree_u1e4_train_sample_eval.sh
-bash scripts/lsreg/run_B_lsreg_fixed0p10_train_sample_eval.sh
-bash scripts/lsreg/run_B_lsreg_dynboth_train_sample_eval.sh
-bash scripts/lsreg/run_B_lsreg_diag_idea1_s0p30_train_sample_eval.sh
-bash scripts/lsreg/run_B_lsreg_diag_inv_s0p40_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_param_cos_train_sample_eval.sh
-bash scripts/expert_contra/run_B_expert_contra_param_shared_uncond_train_sample_eval.sh
-
-bash tb_smoke_200/run_all.sh
-bash tb_smoke_500/run_all.sh
-
-bash scripts/run_all_infer_eval_500K.sh
-```
+Find earlier train, sample and evaluation wrappers with
+`rg --files scripts -g 'run_*_train_sample_eval.sh'`. The
+[server runbook](doc/guides/ProMoE-REPA.md) includes REPA and MoS-REPA
+examples. Use the corresponding dated launch table for GPU allocation.
 
 ### Shell Script Convention
 
-When adding any new train + sample + eval all-in-one `.sh` wrapper, start from the current `scripts/template.sh`; this is required for compatibility with the experiment server. Read `CLAUDE.md`'s "Shell Script Convention" alongside this section. Source `scripts/_python_env.sh` for the pinned absolute interpreters (`/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python` and `/mnt/data2/yujie/.conda/envs/fid_eval/bin/python`). Do not re-hardcode them or rely on `conda activate` at runtime.
+Start each new train + sample + eval wrapper from `scripts/template.sh`.
+Read the matching convention in `CLAUDE.md`. For correction-router runs
+reuse the template-based shared pipeline for the correct scale. Keep
+`CONFIG` and `LOG` in the family script. Change the training entrypoint
+only as the model family requires. Do not add new split-purpose launchers.
 
-Template-specific requirements:
-
-- `scripts/template.sh` uses a sequential train-stop-sample/eval-resume loop. For each `step_list_for_sample` item, it trains to that checkpoint, exits, frees GPUs for sample/eval, then resumes training for the next step.
-- New scripts should only change `CONFIG`, `LOG`, and the training entrypoint (`train.py`, `train_with_repa.py`, `train_with_MoS_repa.py`, or `train_with_mae.py`) unless the experiment genuinely needs extra logic.
-- The template defaults `PROMOE_LATENT_PATH` to `/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz` and writes it into the temporary training YAML's `latent_data_path`; exporting the variable alone would be overridden by an older YAML value. An explicitly supplied `PROMOE_LATENT_PATH` takes precedence. The 2026-10-26 continuation configs also record this deployment path directly.
-- User rule (2026-11-15): all future new and rerun experiment definitions must explicitly use `/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz` as their YAML `latent_data_path` and shell default. Keep the source YAML, template-derived wrapper, and temporary training YAML consistent; do not inherit an older latent path when copying an experiment. This remains the default until the user specifies a different path.
-- Preserve `set -euo pipefail`, repo-root discovery via `SCRIPT_DIR` / `REPO_ROOT`, inline Python YAML parsing, absolute Python interpreter paths, and `find ... -name images | sort -V` evaluation traversal.
-- Keep the temporary YAML's basename identical to the original config so `custom_cfg_name` does not change. Every phase sets `resume_checkpoint: True`; intermediate phases use `num_steps = step + 1`, and the final phase uses the original `num_steps`. The fresh-output check, not a per-phase resume flag, ensures a fresh launch starts at step 0.
-- Preserve `PROMOE_GPU_IDS_OVERRIDE` validation and propagation: it must contain distinct GPU IDs and the same count as YAML `gpu_ids`. Write the actual IDs into the temporary training YAML, use them for sampling, and use the first one for evaluation. Preserve the parsed-field count check so a failed inline Python process substitution cannot silently continue.
-- Default `PROMOE_RESUME=0` requires an empty, real output directory. `PROMOE_RESUME=1` requires this run's own checkpoint; if the phase checkpoint exists, skip training, and skip the whole phase only when every requested CFG has valid evaluator metrics. Do not substitute another experiment's checkpoint.
-- Write combined logs to `LOG="${REPO_ROOT}/logs/log_<name>.log"` and create the parent with `mkdir -p "$(dirname "$LOG")"`. Keep per-experiment `training.log` / `sample.log` under its output directory. Logs must not contain ANSI colour codes; retired logs belong under `logs/archived/<date>/` (see `logs/README.md`).
-- Preserve `log_code_version`: each executed phase records the Git commit, modified tracked-file count, root Python and config hashes, and combined `models/*.py` / `repa/*.py` hashes in the combined log.
-- Legacy split scripts such as `scripts/repa/train_repa_B.sh` and `scripts/repa/sample_and_eval_repa_B.sh` predate the template; do not introduce new split-purpose experiment scripts.
-- Keep `scripts/_python_env.sh`'s fail-fast behavior before touching an output bucket when pinned interpreters are unavailable. Local interpreter fallback requires explicit `PROMOE_ALLOW_LOCAL_FALLBACK=1`.
-- Reuse the strict evaluator predicates in `scripts/_eval_metric_helpers.sh` (for example `promoe_eval_file_metrics_valid` and `promoe_eval_file_fid`) for gate decisions; do not parse evaluator output with an ad-hoc command that can turn malformed values into zero.
-- The template executes the configured checkpoints; it does not implement the 300K FID gate itself. Preserve or add the required experiment/supervisor gate explicitly before allowing 500K, except for a documented user-approved no-gate study.
+- Source `scripts/_python_env.sh` for `/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python`
+  and `/mnt/data2/yujie/.conda/envs/fid_eval/bin/python`. Never hardcode these
+  in wrappers or use `conda activate` at runtime. Fail before touching outputs
+  if unavailable. Local fallback requires explicit `PROMOE_ALLOW_LOCAL_FALLBACK=1`.
+- All new and rerun YAMLs must set `latent_data_path` to
+  `/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz`
+  (user rule, 2026-11-15). Use the same shell default. Write any explicit
+  `PROMOE_LATENT_PATH` override into the temporary training YAML.
+- Preserve `set -euo pipefail`, `SCRIPT_DIR` / `REPO_ROOT` discovery, inline
+  Python YAML parsing, the parsed-field count check and the
+  `find ... -name images | sort -V` evaluation traversal.
+- Validate that `PROMOE_GPU_IDS_OVERRIDE` contains distinct IDs matching the
+  YAML GPU count. Write them into the temporary training YAML, use them for
+  sampling and use the first for evaluation.
+- For each `step_list_for_sample` checkpoint, stop training for sampling and
+  evaluation before resuming. Preserve the YAML basename and set
+  `resume_checkpoint: true` in every phase. Use `num_steps = step + 1` for
+  intermediate phases and the original `num_steps` for the last phase.
+- `PROMOE_RESUME=0` requires an empty, real output directory and a fresh
+  start. `PROMOE_RESUME=1` requires this run's own checkpoint. Skip training
+  for a saved phase, then skip evaluation only if every requested CFG has
+  valid metrics. Never substitute another run's weights.
+- The template itself has no FID gate. Enforce the [continuation rules](#evaluation-and-resume-rules)
+  in the family pipeline or supervisor using `scripts/_eval_metric_helpers.sh`
+  (`promoe_eval_file_metrics_valid`, `promoe_300k_fid_gate` or
+  `promoe_300k_cfg1_fid_gate`). Avoid ad hoc parsing of evaluator output.
+- Set `LOG="${REPO_ROOT}/logs/log_<name>.log"` and run `mkdir -p "$(dirname "$LOG")"`
+  before writing the combined log.
+  Keep `training.log` and `sample.log` under the experiment output directory.
+  Omit ANSI colours. Archive retired logs under `logs/archived/<date>/`
+  per [logs/README.md](logs/README.md).
+- Preserve `log_code_version` for each executed phase. Record the Git commit,
+  modified tracked-file count, root Python and config hashes and combined
+  `models/*.py` and `repa/*.py` hashes.
 
 ### Run-Time GPU Allocation
 
@@ -540,21 +344,17 @@ Every affected `scripts/_run_times/<date>/` directory must carry `commands.md`. 
 | <中文实验描述>（N 卡） | <branch> | bash scripts/_run_times/<date>/<desc>.sh | outputs/<model_name>/<custom_cfg_name>/ |
 ```
 
-Use plain-text cells with no wrapping quotes or backticks, no title, introduction, or notes. Sort current wrapper filenames; sort legacy slot prefixes naturally, preserving their `Slot X.Y · GPU a-b ·` description prefix. Resolve each row through wrapper → semantic script → YAML, use the current branch unless a per-experiment branch is specified, and derive output paths from the effective output root. Exclude helpers. Put unresolved-row notes in chat.
+Use plain-text cells with no wrapping quotes or backticks, no title, introduction, or notes. Preserve an explicit batch priority order, including the December 19, 21 and 22 tables. Otherwise sort current wrappers by filename. Sort legacy slot prefixes naturally, preserving their `Slot X.Y · GPU a-b ·` description prefix. Resolve each row through wrapper → semantic script → YAML, use the current branch unless a per-experiment branch is specified, and derive output paths from the effective output root. Exclude helpers. Put unresolved-row notes in chat.
 
 After creating or re-bucketing a wrapper, generate its adjacent `<wrapper-stem>-describe.txt` with `describe-experiment`. The Markdown table is the maintained launch index; the `command-table` skill separately exports RFC 4180 `commands.csv` for Notion/Excel and does not replace or retire `commands.md`. Report an existing CSV as stale when its wrapper set changes, unless CSV regeneration was also requested.
 
 ### Evaluation Environment
 
-Create evaluation env (TensorFlow-based):
+Use the TensorFlow environment `fid_eval` installed by `scripts/setup_env.sh`.
+From the repository root, point the evaluator at the generated PNG directory.
 
 ```bash
-conda create -n fid_eval python=3.9 -y
-conda activate fid_eval
-cd evaluation
-pip install -r requirements.txt
-conda install -c conda-forge cudatoolkit=11.2 cudnn=8.1.0
-python run_eval.py /path/to/generated/images --count 50000
+python evaluation/run_eval.py /path/to/generated/images --count 50000
 ```
 
 The pinned environment preserves the historical OpenAI evaluation stack. The
@@ -565,7 +365,7 @@ Hopper it falls back to CPU rather than emitting invalid activations.
 Pack PNGs to NPZ without running evaluator:
 
 ```bash
-python run_eval.py /path/to/generated/images --count 50000 --no-eval
+python evaluation/run_eval.py /path/to/generated/images --count 50000 --no-eval
 ```
 
 ## Coding Style & Naming Conventions
@@ -582,64 +382,86 @@ For new model variants:
 
 1. Add the model under `models/models_ProMoE_TC_<variant>.py` or, for Expert-Choice family work, `models/models_ProMoE_EC_<variant>.py`.
 2. Register the `model_name` in the appropriate `model_dict` in `train.py`, `train_with_repa.py`, `train_with_MoS_repa.py`, or `train_with_mae.py`; `sample.py` merges all registries automatically.
+   For routing variants also check `CLEAN_ROUTE_MODELS` (teacher supervision),
+   `CORR_REFERENCE_MODELS` (training reference inputs) and `CORR_ROUTER_MODELS`
+   (sampling corrector). The dual-teacher model needs training references only.
 3. Add `configs/004_ProMoE_<size>_<variant>.yaml`, keeping `model_name`, config filename, and wrapper name aligned.
 4. Create a `scripts/<family>/run_<size>_<variant>_train_sample_eval.sh` wrapper from `scripts/template.sh`.
 5. Validate with `python -m py_compile <modified_python_files>` and `python scripts/check_output_dir.py --config <config>`.
-6. Preview and create the launch wrapper with `scripts/_run_times/new_run.sh --script <wrapper> --gpus N`, first with `--dry-run`.
+6. Preview `scripts/_run_times/new_run.sh --script <wrapper> --gpus N --dry-run`.
+   Check the date, scripts, config and placeholder GPU IDs before repeating without `--dry-run`.
 7. Generate the adjacent `*-describe.txt` and update the date directory's `commands.md`.
 
 Before rerunning an experiment after model-code changes, do not reuse the old config name if an output directory already exists. Use `python scripts/check_output_dir.py --suggest-version <config>` and move the config, semantic script, and run-time wrapper together to a fresh `_vN` name so the new run writes to a clean `outputs/<model_name>/<custom_cfg_name>/` directory.
 
 ### Codex Experiment Workflow Skills
 
-Use the matching `.agents/skills/<name>/SKILL.md` for the four workflows below. They are one-shot experiment workflows rather than review loops. Preserve unrelated staged, unstaged, and untracked work. For Codex operation details, the `.agents/skills/` definition takes precedence over the analogous Claude slash-command text; for repository facts and experiment claims, use this `AGENTS.md` first, executable code/config next, and `CLAUDE.md` only as supplemental documentation. These workflows never launch training, sampling, evaluation, preprocessing, downloads, or GPU jobs; never modify runtime data under `outputs/`, `pretrained_ckpt/`, `training_logs/`, smoke/TensorBoard directories, or uppercase `REPA/`; and never stage, commit, push, force-push, amend, reset, or stash.
+Use the corresponding `.agents/skills/<name>/SKILL.md`. These four workflows
+prepare definitions only. Never launch jobs, preprocess, download data,
+modify runtime artifacts or change Git state (including staging, committing,
+pushing, amending, resetting or stashing). Preserve unrelated work. For Codex
+procedures follow `.agents/skills/`. For project rules use this file, verify
+behavior in code and YAML, and treat `CLAUDE.md` as supplemental.
 
-#### `new-experiment`
-
-- Use for a new model variant, config-only ablation, experiment config, or all-in-one train + sample + eval wrapper. Distinguish variants that need model code and registry changes from ablations already supported by existing runtime code.
-- Inventory compatible partial work before editing. Reuse a valid partial chain, create only missing artifacts, and make repeated invocations idempotent; never overwrite incompatible files or create a second launcher for the same semantic script and output bucket.
-- Preserve template structure and validate consistency across the model/registry, numeric-prefixed YAML, semantic wrapper, and dated run-time wrapper. Run syntax checks plus `python scripts/check_output_dir.py --config <config>` before allocation.
-- Allocate only when no equivalent run-time wrapper exists. Preview `scripts/_run_times/new_run.sh` with `--dry-run`, inspect the date, GPU count, placeholder `gpu_ids`, script, config, and wrapper, then rerun the same command without `--dry-run`. Any positive GPU count is supported; actual IDs are claimed at launch.
-- After the target wrapper validates, compose `describe-experiment` for its adjacent description and maintain `commands.md` in the required table-only format. Report an existing `commands.csv` as stale if affected; regenerate that CSV only when `command-table` was also requested.
-
-#### `rerun-experiment`
-
-- Use after model/config semantic changes, or when an unchanged `model_name` and config basename would collide with or resume an old output. Resolve the complete config, semantic-script, dated-wrapper, and description set before editing.
-- Enumerate existing version chains and use `python scripts/check_output_dir.py --suggest-version <config>` to choose a coordinated fresh `_vN` basename unless the user supplied one. Missing or stale descriptions are generated-sidecar repairs and never justify advancing `_vN`.
-- Rename text files with `apply_patch` add/delete operations, not `git mv`, so the Git index is untouched. Update exact `CONFIG=`, `LOG=`, and `exec bash` references in lock-step and preserve executable modes.
-- Keep the existing GPU-count header, claim logic, and YAML `gpu_ids` unchanged (including fixed assignments on legacy wrappers), never call `new_run.sh`, and never alter or delete the old output directory. Regenerate each affected description and `commands.md` after validation; report an existing CSV as stale unless its regeneration was requested.
-- A missing run-time wrapper requires a handoff to `new-experiment`. Requests for a parallel seed/independent copy, or to keep both old and new launch definitions, likewise use `new-experiment` to create a distinct output bucket and launch wrapper.
-
-#### `command-table`
-
-- For one dated batch, trace each launch wrapper through its semantic script and YAML config, and write or replace only `scripts/_run_times/<date>/commands.csv`.
-- Read `command-tables/command-table-template.csv` and preserve the exact columns `实验描述,git分支,启动命令,输出位置`. Use plain-text cells and RFC 4180 quoting.
-- Sort current wrappers by filename and legacy slots naturally, including historical `.3`/`.4` slots. Use the current Git branch unless the user specifies a per-experiment branch, and derive output as `{output_root}/{model_name}/{config_basename}/`; a top-level `output_dir` changes only `output_root`.
-- Report unresolved rows. This CSV-only workflow leaves the required `commands.md` intact; report any actual mismatch, but do not call it obsolete or suggest deleting it. Wrapper-changing workflows maintain that Markdown table automatically.
-
-#### `describe-experiment`
-
-- Trace each dated wrapper through the semantic script, config, registry, model implementation, and relevant project documentation. Ground every claim in inspected code, config, or documentation rather than inferring behavior from filenames.
-- Write Chinese-first bilingual plain text beside the wrapper as `<wrapper-basename>-describe.txt`, with two to four numbered changes in importance order.
-- Compare the experiment with both the base ProMoE TC/EC design and its immediate inheritance parent or meaningful sibling/default flag setting. Claim step-0 equivalence, parameter changes, checkpoint-loading behavior, or train-fresh requirements only when the implementation or documentation proves them.
-- Descriptions are generated sidecars: write only the adjacent `*-describe.txt`, and regenerate a missing or stale description in place without changing the experiment suffix or GPU allocation.
+- [new-experiment](.agents/skills/new-experiment/SKILL.md) covers new models,
+  config ablations and missing launchers. Inventory existing files first.
+  Reuse compatible work, fill gaps and avoid duplicate launchers or output
+  directories. Use this workflow for independent copies and parallel seeds.
+- [rerun-experiment](.agents/skills/rerun-experiment/SKILL.md) versions a
+  complete existing definition. Check prior versions, then rename the YAML,
+  family script and dated wrapper together with `apply_patch` add/delete
+  operations. Update `CONFIG=`, `LOG=` and `exec bash` references. Preserve
+  executable modes, GPU count, claim logic and YAML IDs. Never call
+  `new_run.sh` during a rename or touch old outputs. Rebuild descriptions
+  and the launch table. If the dated wrapper is missing or both versions
+  must coexist, use `new-experiment`.
+- [describe-experiment](.agents/skills/describe-experiment/SKILL.md) writes
+  only the adjacent `*-describe.txt`. Verify the wrapper, YAML, registry and
+  implementation. Give two to four numbered changes in Chinese-first bilingual
+  plain text. Compare with base TC/EC and the direct parent or control.
+  Support equivalence, parameter and checkpoint claims with evidence.
+  Repair descriptions in place without advancing `_vN` or changing GPUs.
+- [command-table](.agents/skills/command-table/SKILL.md) exports only
+  `scripts/_run_times/<date>/commands.csv`. Use
+  `command-tables/command-table-template.csv`, plain text, RFC 4180 quoting
+  and the exact columns `实验描述,git分支,启动命令,输出位置`. Sort by filename
+  or natural legacy slot order. Follow the branch and output rules above.
+  Report unresolved rows or mismatches and leave `commands.md` intact.
 
 ## Testing Guidelines
-No dedicated `tests/` directory. Use smoke checks aligned to your change surface:
 
-- Training changes: `python train.py --config ...`, `python train_with_repa.py --config ...`, `python train_with_MoS_repa.py --config ...`, or `python train_with_mae.py --config ...`.
-- Sampling changes: `python sample.py --config ...` (with `--step_list_for_sample` / `--guide_scale_list` as needed).
-- Evaluation changes: run from inside `evaluation/`: `python run_eval.py ...`.
-- Analysis changes: run the relevant entry script under `analyses/`; for FLOPs/statistics, use `python analyses/run_compute_flops.py --help` for import/CLI validation or a checkpoint-backed smoke run with `--ckpt ...`.
-- Syntax checks: `python -m py_compile <modified_python_files>`.
-- End-to-end REPA-DYNA smoke check: run one wrapper in `scripts/dynamic_repa/` and verify train/sample/eval logs are produced.
-- End-to-end MoS-REPA smoke check: run `bash scripts/MoS_repa/run_B_repa_mos_train_sample_eval.sh` and verify train/sample/eval logs are produced.
-- Cross-alignment / monitoring changes: run `bash tb_smoke_200/run_all.sh` or `bash tb_smoke_500/run_all.sh` and verify `monitor/` TensorBoard scalars are emitted.
-- One-click experimental wrappers take their interpreters the way `scripts/template.sh` does: `source scripts/_python_env.sh`, which pins `/mnt/data2/yujie/.conda/envs/promoe_gemm/bin/python` for training/sampling and `/mnt/data2/yujie/.conda/envs/fid_eval/bin/python` for evaluation and fails before any output bucket is touched when they are missing. Do not re-hardcode the paths.
-- When writing a new training + sampling + evaluation three-in-one shell script, start from `scripts/template.sh`, preserve its interpreter-launch pattern and its `PROMOE_GPU_IDS_OVERRIDE` / `PROMOE_RESUME` handling, swap the training entrypoint as needed (`train.py`, `train_with_repa.py`, `train_with_MoS_repa.py`, or `train_with_mae.py`), and do not replace it with `conda activate`; otherwise the script may fail on the experiment server.
-- For new analysis entrypoints, add a matching `analyses/<basename>.md` usage guide and keep shared logic in a subpackage under `analyses/` rather than embedding everything in the root script.
+Run `unittest` from the repository root. Put new permanent regression tests
+in `test/test_*.py`. Existing tests also live under `analyses/`, `models/`,
+`preprocess/` and `evaluation/`. Use module names when a directory lacks
+`__init__.py`. Use `promoe_gemm` for model tests and `fid_eval` for tests
+that import TensorFlow.
 
-If you touch dataset traversal, latent mapping, or preprocessing logic, clear/regenerate `preprocess/image_paths_cache.txt` before re-running checks.
+Choose checks that cover the change. The following commands exercise gate
+boundaries, the December ablations and sampling statistics independently.
+
+```bash
+python -m unittest -v test.test_300k_fid_gate
+python -m unittest discover -s test -t . -p 'test_*_2026_12_22.py'
+python -m unittest -v test.test_sample_expert_load test.test_backfill_sample_expert_load
+```
+
+- For Python edits run `python -m py_compile <modified_python_files>`.
+  For wrappers run `bash -n <script>` per file and check the YAML with
+  `python scripts/check_output_dir.py --config <config>` for a fresh run.
+- For routing or loss changes, check forward and gradient behavior with
+  the relevant model tests and `test.test_auxiliary_loss_backward`. For
+  resume changes include `test.test_optimizer_resume_compat` and pipeline tests.
+- For dataset traversal, latent mapping or preprocessing changes, rebuild
+  the affected generated index (`preprocess/image_paths_cache.txt` for images,
+  `preprocess/latent_paths_cache.txt` for encoded latents) before data checks.
+- For new analysis entrypoints, include `analyses/<basename>.md`, keep
+  shared logic in a subpackage and check the CLI with `--help`.
+
+When a GPU smoke run is requested, use the relevant entrypoint or family
+wrapper and inspect the training, sampling and evaluation logs. For
+cross-alignment monitoring use `bash tb_smoke_200/run_all.sh` or
+`bash tb_smoke_500/run_all.sh` and check `monitor/` TensorBoard scalars.
+Follow the workflow and cleanup rules below.
 
 ## Workflow Rules
 - Clean up smoke-test artifacts immediately after a smoke or sanity run finishes, whether it succeeds or fails. Remove temporary configs, temporary scripts, and smoke-only output directories such as `outputs/<model>/<smoke_cfg>/`; do not delete long-lived real outputs, `pretrained_ckpt/`, `training_logs/`, or project-level caches unless explicitly requested.
@@ -666,15 +488,66 @@ Use concise, imperative, single-scope commit subjects. In PR descriptions, inclu
 When the user asks to push, treat that as permission to commit relevant current WIP first, then push. Still stage explicit paths only; do not use `git add -A` or `git add .`, do not stage secrets or `*.local.json`, do not bypass hooks with `--no-verify`, and do not force-push to `main` or `master`.
 
 ## Configuration Notes
-- Set `cfg.data_path` (or the `PROMOE_DATA_PATH` env var, or a YAML override) to the ImageNet `train/` root before preprocess/train; it defaults to the shared `/lustre01/yujie/dataset/imagenet/train`. This absolute path is `train`-once-safe — no component but the `train/` dir contains the substring 'train' — which train.py's latent derivation via `str.replace('train', ...)` requires (keep any override the same way).
-- On a fresh server, run `preprocess/prepare_imagenet.sh` **once manually** before launching a batch (it is intentionally NOT auto-invoked by the run scripts — co-scheduled jobs would otherwise both trigger download/encode, and the later job would idle-block on the `flock`). It auto-downloads full-resolution ImageNet-1K (HuggingFace→ModelScope), materialises it to `/lustre01/yujie/dataset/imagenet/train/<label:04d>/`, provisions the VAE, and VAE-encodes everything — idempotent, resume-safe, `flock`-locked as a safety net, and it verifies every image has a latent before finishing. Training then reads `/lustre01/yujie/dataset/imagenet/train` via `config.py`'s default. The data lives outside the repo (nothing to commit).
-- Parquet-direct mode: if raw HF parquet shards already exist (default `/lustre01/qianyuan/data/ILSVRC/imagenet-1k/data`, override `PROMOE_PARQUET_DIR` / `--parquet-dir`), `prepare_imagenet.py` auto-detects them and encodes latents DIRECTLY from parquet via `preprocess/encode_latents_from_parquet.py` (shard-parallel, per-file resume), skipping re-download and the intermediate JPEG folder. Output `<latent_root>/<label:04d>/*.latent.npz` uses the same 8-channel `.latent_dist.parameters` format as `preprocess_vae.py`. Training reads it via the `LatentFolder` dataset when a config sets `use_encoded_latents: True`; numeric directories use `int(<label:04d>)`, while standard ImageNet synset directories use their sorted `ImageFolder` index. Neither layout needs an image folder or `replace('train',...)`; the latent path comes from `cfg.latent_data_path` / `PROMOE_LATENT_PATH`. The 2026_07_01 non-REPA configs set the flag; REPA still needs the JPEG path. `preprocess/latent_paths_cache.txt` is the LatentFolder equivalent of the image cache (prepare rebuilds it sorted).
+
+### Data, devices and runtime
+
+- The December configs set both `use_pre_latents: true` and `use_encoded_latents: true`.
+  `train.py` reads `<latent_data_path>/<label>/*.latent.npz` directly through
+  `LatentFolder`. Numeric directories encode class IDs. Synsets follow sorted
+  `ImageFolder` order. The generated index is `preprocess/latent_paths_cache.txt`.
+  No JPEG tree is required for these runs.
+- In image mode, `cfg.data_path` defaults to `/lustre01/yujie/dataset/imagenet/train`
+  and supports `PROMOE_DATA_PATH` or a YAML override. When only `use_pre_latents`
+  is true, paths come from `preprocess/image_paths_cache.txt`. The loader replaces
+  `train` with `sd-vae-ft-mse_Latents_256img_npz` and changes the extension to
+  `.latent.npz`. Only the final `train` component may contain that substring.
+  REPA and MoS-REPA still need raw images for teacher features.
+- If latents are missing, prepare them once manually with
+  `bash preprocess/prepare_imagenet.sh` on the data server. Keep this out of
+  concurrent launchers. The script resumes encoding and rebuilds sorted
+  indexes. With existing parquet shards it uses
+  `preprocess/encode_latents_from_parquet.py` directly. The default shard
+  directory is `/lustre01/qianyuan/data/ILSVRC/imagenet-1k/data`
+  (`PROMOE_PARQUET_DIR` or `--parquet-dir` overrides it). Set `PROMOE_LATENT_PATH`
+  to the prepared directory if it differs from the deployment default.
+- `PROMOE_LATENT_RAM_CACHE` controls the shared input cache for encoded latents.
+  It defaults to enabled. `PROMOE_LATENT_RAM_CACHE_DIR` overrides the cache
+  location. `PROMOE_HW_MONITOR` controls performance logging.
+- For eligible BF16 expert layers, `PROMOE_MOE_GROUPED_GEMM_BACKEND=auto`
+  probes CUTLASS or Triton. Preserve the per-expert fallback and checkpoint
+  layout. `PROMOE_MOE_GROUPED_GEMM=0` disables grouped dispatch.
 - `custom_cfg_name` is auto-injected from `--config` filename stem and used in output path construction.
 - Training uses `gpu_ids` from YAML to set `CUDA_VISIBLE_DEVICES` when provided.
 - `total_train_batch_size` is global; `train.py` derives `train_batch_size = total_train_batch_size // world_size`. Changing a run from four to two GPUs therefore changes the per-GPU batch but not the configured global batch (verify divisibility before launching).
 - Sampling uses `sample_gpu_ids` only if provided; otherwise it uses all visible GPUs.
+
+### Clean-route and correction-router models
+
+Keep `clean_route_config`, `corr_router_config` and `MoE_config` as siblings
+under `DiT_<size>_config`. Sampling controls live at the top level.
+
+- The combination requires `teacher_sigma_ratio: 0.0`. Its no-grad teacher uses
+  the true class and uncorrected scores. `teacher_input: clean` uses the real
+  latent and can share the final reference forward. `estimated` uses an unmasked
+  conditional estimate. `estimated_null` shares the null-class estimate before
+  student endpoint masking and requires `reference_dropout_mode: null_class`
+  with `no_reference_prob: 1.0`.
+- The combination's `align_detach_base` and `align_detach_correction` flags
+  default to false and are mutually exclusive. They change only the alignment
+  scores to `sg(s) + δ` or `s + sg(δ)`, respectively. `sg` stops the gradient
+  of its argument. `corr_router_config.detach_inputs` separately controls
+  gradients through the corrector inputs.
+- `align_block_reduction` defaults to `sum`. With `mean`, each block divides
+  its alignment weight by the number of MoE blocks (B/L/XL use 6/12/14).
+  `clean_route_align_loss` sums the weighted losses. `clean_route_kl` is a
+  diagnostic across objectives.
 - Clean-route scheduling applies to the selected `align_loss_type` (`kl` by default,
-  `mse` or `hard_ce`). Dual-teacher and projector models support only `kl`.
+  `mse`, `centered_mse`, `centered_l1` or `hard_ce`). Dual-teacher and projector
+  models support only `kl`. For `centered_mse` and `centered_l1`, subtract each
+  token's mean over experts separately from student and teacher scores, sum
+  squared or absolute differences over experts, then average over tokens. All
+  score-regression objectives ignore temperature and retain KL diagnostics.
+  Centering applies only to alignment. Routing and expert gates keep their original scores.
   The optional `align_start_step` and `align_warmup_steps` settings live
   under `DiT_*_config.clean_route_config`, both nonnegative integers defaulting to
   zero (the original fixed coefficient). Before the start the alignment weight is zero.
@@ -691,6 +564,28 @@ When the user asks to push, treat that as permission to commit relevant current 
   5e-4. Each trains fresh to 300K, evaluates, resumes to 500K, then evaluates
   again on four GPUs, with CFG 1.0/1.5 and 50K samples per CFG at both steps;
   the original fixed-weight experiment is the control.
+- Correction-router training supports optional `DiT_*_config.corr_router_config.detach_inputs`
+  (boolean, default `True`). When `False`, active backbone inputs entering the
+  corrector (`e`, `h`, and when enabled `s`, `c`, `r` in `sigma_ref` mode) keep
+  their autograd graphs so corrector gradients flow back into the backbone,
+  while auxiliary reference-generation passes remain under `no_grad` and
+  autocast reference prestaging is skipped when `reference_embed.requires_grad`.
+- `reference_dropout_mode: zero` accepts `0 <= no_reference_prob < 1`.
+  `null_class` also accepts `1.0` and requires `reference_mode: previous`.
+  `previous_state_null_class` also requires `previous_state_mode: model_velocity`.
+  `reference_velocity_use_corrector: false` disables the corrector for
+  auxiliary velocity predictions only.
+- `use_token_input` enables `h`. The separate `use_reference_embedding`,
+  `use_score_input`, `use_condition_input` and `use_reference_sigma_input`
+  flags default to true. Setting one to false masks the corresponding
+  projection's input in training and sampling.
+  `reference_time_mode` defaults to `sigma_ref`. Both fixed encodings,
+  `log_gap` (66 features) and `delta_sigma` (backbone width), bypass the
+  timestep MLP and require `use_reference_sigma_input: true`.
+- `gate_score_source` defaults to `corrected`. The combination also supports
+  `base` and `decoupled`, which change the FFN weight while retaining Top-k
+  selection on `s + δ`. `delta_zero_mean` centers the correction itself and
+  can change the gate. Leave it off for the centered alignment experiments.
 - Correction-router training supports optional `DiT_*_config.corr_router_config.previous_state_mode`:
   `model_velocity` (default) keeps the original two auxiliary no-grad forwards;
   `same_noise` constructs the previous state as `(1 - sigma_ref) * z + sigma_ref * noise`
@@ -701,7 +596,10 @@ When the user asks to push, treat that as permission to commit relevant current 
   Gap/no-reference draws, stop-gradient, losses and sampling are unchanged. `train.py`
   supplies `corr_router_z` / `corr_router_noise` to the plain model; the clean-route
   combination reuses `clean_route_z` / `clean_route_noise`, with its teacher unchanged.
-- User rule (2026-10-30): all future correction-router experiment definitions
+
+### Sampling and reference velocity
+
+- By user decision (2026-10-30), all new correction-router experiment definitions
   must explicitly set top-level `corr_reference_velocity: cfg` for sampling and
   evaluation. This includes plain corr_router, clean-route combinations,
   same-noise variants, continuation scripts, and every evaluated CFG scale.
@@ -738,6 +636,20 @@ When the user asks to push, treat that as permission to commit relevant current 
   internal names, and samples CFG 1.0 then 1.5 with 50K images each. No weights are
   copied. The shared `scripts/corr_router/_dual_reference_eval.sh` checks all four
   mode/CFG metrics and resumes the two experiments independently.
+- With `reference_mode: previous`, sampling reuses the last step's estimate.
+  Only this mode supports `corr_skip_first_step_corrector: true`. The
+  `current`, `current_history` and `current_refined` modes require CFG-fused
+  velocity and make additional preliminary predictions.
+- `sample.py` records final conditional Top-k assignments for supported TC
+  models by default. Disable with `record_sample_expert_load: false` or
+  `--no-record-sample-expert-load`. Counts include padded sampling batches.
+  Check `is_complete` and `recorded_images` in `expert_load_summary.json`
+  before comparing runs. Only compatible, disjoint batches can merge.
+  The [backfill](analyses/run_backfill_sample_expert_load.md) skips decoding
+  and leaves PNGs and evaluator results intact.
+
+### Other model families
+
 - `train_with_repa.py` and `train_with_MoS_repa.py` read REPA behavior from top-level `repa_config`; model-level REPA knobs live under `DiT_*_config.repa_config` in YAML.
 - MoS-REPA configs (for example `004_ProMoE_B_repa_MoS.yaml`) additionally set `DiT_*_config.repa_config.num_teacher_blocks`; keep it aligned with the chosen teacher encoder depth.
 - Dynamic-select configs (`004_ProMoE_B_repa_dyna_select*.yaml`) control token selection via `DiT_B_config.repa_config.repa_select_ratio`.
@@ -790,7 +702,10 @@ Model registry and forward conventions:
 - `train_with_MoS_repa.py` hosts MoS, naive/choice/separate/blockwise/per-block/fused variants, multi-align, teacher-affinity multi-align, shared-routed spectral-responsibility multi-align, teacher-conditioned expert-geometry multi-align, first-order denoising-regret routing (`ProMoE_TC_REPA_Multi_Align_FDRR_B`), and standard REPA + MoS cross-alignment families.
 - `train_with_mae.py` hosts `group_align` and `group_align_proj` families.
 - Plain DiT and most ProMoE variants return a tensor. Teacher-free Base-FDRR returns `(prediction, denoising_regret_loss)` only during training and a tensor during eval; `train.py` owns this contract. REPA variants return `(pred, zs_proj)` during training. MoS-REPA, multi-align, fused MoS, and cross-alignment variants return `(pred, alignment_loss)` during training. Teacher-affinity, spectral-responsibility, teacher-conditioned expert-geometry, and first-order denoising-regret multi-align return `(pred, alignment_loss, auxiliary_loss)`; `train_with_MoS_repa.py` dispatches the third value by registered family and weights it with `teacher_affinity_coeff`, `spectral_responsibility_coeff`, `expert_geometry_coeff`, or `denoising_regret_coeff`, respectively.
-- ProMoE routing contrastive loss generally flows through the `AddAuxiliaryLoss` autograd wrapper even when `forward()` returns a plain tensor.
+- ProMoE injects routing contrastive and alignment gradients through
+  `AddAuxiliaryLoss` even when `forward()` returns a tensor. In `train.py`
+  keep `backward_with_auxiliary_loss` so AMP scaling and `grad_mix` apply
+  to injected gradients as well as the primary loss.
 
 REPA config scope:
 
@@ -814,15 +729,7 @@ Variant-specific notes:
 - FDRR model-level fields are `denoising_regret_block`, `denoising_regret_probe_interval`, `denoising_regret_token_ratio`, `denoising_regret_candidate_mode`, `denoising_regret_confidence_quantile`, `denoising_regret_temperature`, `denoising_regret_warmup_steps`, `denoising_regret_ramp_steps`, `denoising_regret_label_roll`, `denoising_regret_seed`, and `denoising_regret_eps`. Teacher-free Base-FDRR places them under `DiT_B_config.denoising_regret_config`; Multi-Align FDRR keeps them under nested `DiT_B_config.repa_config`. The positive arm uses label roll `0`; the archived REPA matched control uses `1`.
 - Both FDRR implementations run the inner diffusion-MSE `autograd.grad` under `suppress_auxiliary_loss_backward()` so routing-contrastive `AddAuxiliaryLoss` nodes do not enter the utility-label query; ordinary outer backward must retain the auxiliary injection. The probe-v4 `fdrr_gate_v1` checkpoint gate belongs to the archived Multi-Align FDRR experiment and requires a Base Multi-Align checkpoint step >=10K. Teacher-free Base-FDRR instead requires its Base-equivalence tests, a same-seed fresh `ProMoE_TC_B` control, and the separate Base-shape <=10% overhead/four-GPU memory gate before launch.
 
-Latent mode and cache behavior:
-
-- With `use_pre_latents=True`, both training and preprocessing rely on `preprocess/image_paths_cache.txt`. `prepare_imagenet.py` rebuilds this cache deterministically (sorted, atomic write) before preprocessing so DDP ranks don't race to regenerate it; `preprocess_vae.py` also skips images whose `.latent.npz` already exists and writes latents atomically.
-- Latent path rule in training is string-based: image path replaces `train` with `sd-vae-ft-mse_Latents_256img_npz`, extension becomes `.latent.npz`.
-- Keep dataset naming aligned with this replacement rule, or update the code.
-- In REPA training with `use_pre_latents=True`, the dataset additionally loads raw images for teacher feature extraction.
-- In MoS-REPA training, teacher features are extracted from all teacher blocks and aligned block-wise against every DiT block.
-
-Weight caching:
+### Weight caching
 
 - VAE auto-cache path: `pretrained_ckpt/vae/<hf_repo_id_with_slash_replaced>/` (unless `--vae-path` is passed).
 - REPA teacher cache path: `pretrained_ckpt/encoder/<hub_name>/state_dict.pth` (unless `--repa-enc-path` is passed).
@@ -843,3 +750,128 @@ Evaluation notes:
 - It accepts sampling's rounded-up output count, requires contiguous unique names `img<index>_class<label>.png` from index zero, and streams exactly the requested `--count`. A missing image, malformed index, or invalid ImageNet label is a hard error.
 - Evaluation writes `<image_folder>_eval_openai.txt`. Only `--save-npz` and `--no-eval` create `<image_folder>.npz`. The evaluator caches reference statistics, features and radii by default.
 - Evaluator subprocess failures are logged and propagated as nonzero exits. `run_eval.py` resolves `evaluator.py` relative to its own file, so it may be launched from the repository root or `evaluation/`.
+
+## Earlier studies and exceptions
+
+The following settings apply to their named experiments. Keep their original
+controls and exceptions when reproducing or resuming them.
+
+**[2026-11-02 teacher and corrector mechanisms](scripts/_run_times/2026_11_02/commands.md).**
+All six B runs start fresh on four GPUs, use the standard B gate and have
+no distillation delay or warmup.
+
+1. `B_clean_route_dual_teacher`: no corrector. Real and estimated clean teachers
+   supervise raw student routing with KL weights 2.5e-4 each, temperature 0.07.
+   All conditional images receive a valid estimate; no reference dropout.
+   Teachers run at t=0 with raw routing, batched together without gradients.
+   Model `ProMoE_TC_B_clean_route_dual_teacher` has training reference inputs
+   (`CORR_REFERENCE_MODELS`) but no sampling corrector (`CORR_ROUTER_MODELS`).
+2. `B_clean_route_student_ratio0_align_projector`: real-clean teacher only;
+   training-only MLP + Sigmoid, then the existing temperature softmax, before
+   student KL (5e-4). Raw student scores still select and weight experts and
+   define contrastive assignments. Projector hidden size 256; input differentiable.
+3. `B_clean_route_student_ratio0_token_corrector`: real-clean teacher only;
+   `d = MLP(sg(current_MoE_token), sg(raw_scores))`, hidden size 256 and zero
+   output initialization. Actual routing and KL both use differentiable `s+d`.
+   No estimated reference or reference dropout. Only MLP inputs are detached.
+4. `B_corr_router_current_ref`: corrector only, `reference_mode: current`.
+   Training uses one no-grad current-point prediction for each referenced image;
+   50% reference dropout is retained. Sampling first obtains a preliminary
+   CFG-fused current-point velocity, forms its clean estimate, then reruns the
+   conditional prediction at the same x,t. Unconditional prediction is reused:
+   two forwards per step at CFG 1.0, three at CFG 1.5. Gaps are drawn for RNG
+   parity but ignored. `corr_reference_velocity: cfg` is required for this sampler.
+5. `B_estimated_route_student_corr_router`: combo `teacher_input: estimated`.
+   Estimate clean latents for ALL conditional images. Only the student's
+   reference uses the original 50% dropout (and sigma_ref=1 when absent);
+   the teacher always gets an unmasked estimate at t=0, routes uncorrected,
+   and supervises s+d with KL 5e-4. Dropped-reference images still receive KL.
+   FM targets, student contrastive, previous-step sampling and other settings
+   remain the parent's. Reference-generation work increases, teacher count does not.
+6. `B_clean_route_student_ratio0_corr_router_kl_detach_base`: combo-only
+   `align_detach_base: True`, KL on `sg(s)+d`, actual routing/FM on `s+d`.
+   This is symmetric to the October 31 `align_detach_correction` arm; flags
+   are mutually exclusive. Only the local direct KL-to-raw-score gradient
+   stops, not FM, contrastive, or all indirect gradients from later layers.
+
+The original combo defaults remain `teacher_input: clean`,
+`align_detach_base: False`; reference mode defaults to `previous`. Experiments
+4-6 explicitly sample with CFG-fused reference velocity; 1-3 have no external
+sampling reference. All teachers share current model weights and use no-grad
+targets. The three new classes are registered in train.py and merged by sample.py.
+
+**[2026-10-31 scale-up and ablations](scripts/_run_times/2026_10_31/commands.md).**
+The ten runs use `B_clean_route_student_ratio0_corr_router_cfg_ref` as the
+reference method. Keep the corresponding [roadmap](doc/roadmap/design-todo.md)
+section in sync. All ten start fresh on four GPUs with CFG-fused reference
+velocity for evaluation. The eight B runs use the standard B gate. The L and
+XL runs use their respective backbone dimensions and the B hyperparameters
+without delay or warmup. Both continue to 500K after valid 300K evaluations.
+
+- The B delay (100K) and warmup (200K) runs use the complete combination
+  with final KL weight `5e-4`. The standalone October 30 controls are separate.
+- The B weight sweep changes only `clean_route_config.align_lam` to `1e-4`,
+  `1e-3` or `5e-3` from step 0. Reuse the `5e-4` combination and zero-KL
+  correction-router controls.
+- Three B runs at fixed `5e-4` mask the entire reference embedding including
+  position, mask the raw score input, or set `align_detach_correction: true`,
+  respectively. Apply masks during both training and sampling. Keep the
+  masked projections in the graph with zero weight gradients for DDP and
+  preserve their checkpoint keys.
+
+**Historical H/R/O/P study.** The original matrix combined heterogeneous
+routed experts (H), LS-Reg load balancing (R), expert-output regularization
+(O) and expert-parameter regularization (P). The October 3 redesign superseded
+that matrix. Keep REPA and DINO outside the current research line. Any
+future DINO work is limited to routing, load or specialization signals.
+Direct DINO feature alignment remains out of scope.
+
+**Redesigned combination study (2026-10-03, user decision).** The user reopened
+the combination work with a new design that replaces the H/R/O/P matrix:
+global routing-contrastive class centers are on in every combination arm, the
+heterogeneous experts (`H`) are deferred to the end, and the remaining modules
+are combined in pairs before stacking more, in the priority LS-Reg > expert
+parameter regularization > expert output regularization. The first batch
+(`scripts/_run_times/2026_10_03/`, model `ProMoE_TC_B_regcombo`) has two
+four-arm groups on 2 GPUs each -- LS-Reg + parameter repulsion and LS-Reg +
+output repulsion -- where each group holds one anchor with its single-module
+coefficients and three arms sweeping the L2 temperature only; plus two separate
+studies of the global mechanism, LS-Reg with global counts (2 GPUs, like
+`lsreg_diag_idea1_s0p05`) and output repulsion with global pooling (4 GPUs, like
+`expert_contra_output`). By the user's decision every run of this batch is
+evaluated at 300K and 500K without a 300K stop, the 2-GPU arms are compared with
+each other rather than with the 4-GPU baseline, and no multi-seed repeat is run.
+
+As of 2026-09-14, only the `HROP` combination was actually launched. Its 300K
+CFG 1.0/1.5 FIDs were `31.19`/`10.07`; it was abandoned before 500K. These
+also fail the canonical Base gate (`30.86`/`9.73`). The other nine planned
+combination arms were never launched and their configs, wrappers, descriptions,
+and queue supervisor were deleted pending a redesigned study. Do not recreate
+or schedule those arms from the historical design notes without an explicit
+redesign decision.
+
+Adaptive-depth (`scripts/adepth/`) is a separate historical exploration, not
+part of the H/R/O/P factorial study. Its repeated application of the same
+MLP is not evidence of meaningful additional reasoning. New adaptive-depth
+variants require the user to reopen this direction explicitly. An already-running
+adaptive-depth job must still reach its declared 300K evaluation boundary before the 300K FID gate is
+applied; do not stop it early from an intermediate loss or checkpoint.
+
+**Approved continuations and schedules.**
+
+On 2026-10-26 the user explicitly selected `B_adepth_q0p3_p_only`,
+`B_clean_route_student_ratio0_corr_router`, and `B_corr_router` for continuation
+from their own 300K checkpoints to 500K, on four GPUs each. The two correction-router
+arms are approved exploratory exceptions to the 300K dual-CFG gate. Their configs
+under `configs/resume_500k/` intentionally retain the original YAML basenames and
+model names, so checkpoints and 500K evaluations stay in the original output buckets.
+These are same-run extensions, not fresh experiments or `_vN` reruns. The launchers
+require an existing checkpoint at or beyond 300K, select the greatest saved step up
+to 500K, and pin that step via `resume_checkpoint_step`; they must not start from scratch.
+
+On 2026-10-30 the user selected three training experiments
+(`B_clean_route_student_ratio0_align_delay100k`,
+`B_clean_route_student_ratio0_align_warmup200k`, and `B_top3`) to train from
+scratch to 300K, evaluate, resume their own weights to 500K, then evaluate again.
+Both checkpoints use CFG 1.0/1.5 with 50K samples per CFG on four GPUs. These
+three arms continue after a successful 300K evaluation without a FID threshold gate.

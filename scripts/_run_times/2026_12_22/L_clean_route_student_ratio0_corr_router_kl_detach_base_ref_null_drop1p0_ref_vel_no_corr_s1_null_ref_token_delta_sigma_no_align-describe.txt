@@ -1,0 +1,8 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19，L 规模 {e, h, Δσ} KL 母版）。
+
+核心改动 / Core changes（相对直接对照）:
+1. 纯矫正器对照 / Corrector only。将 `align_lam: 0.0` 用于 L 规模，保留干净图教师诊断、Flow Matching 和学生路由对比损失。矫正器继续用 {e, h, Δσ} 预测 δ，学生按 s + δ 选择专家并计算门控权重。
+2. 默认截断输入梯度 / Detached inputs。省略 `detach_inputs`，沿用默认 `detach_inputs: true`。FM 仍能训练矫正器，但经 δ 的梯度会在 e 和 h 处截断。空类速度正反推仍在 `no_grad` 下执行。本批第 6 组与第 7 组 L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach 仅差输入截断开关，与 12-21 B 规模 B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align 使用相同的矫正器和对齐设置。
+3. 仅评估 300K / 300K-only。另两项改动为 `num_steps: 300001` 和 `step_list_for_sample: [300000]`。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。使用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。两档 FID/IS 均有效后结束，不设 FID 阈值，不续训 500K。恢复时只补齐 300K 阶段。输出写入 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align/。

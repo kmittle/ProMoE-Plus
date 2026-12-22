@@ -12,8 +12,11 @@ By default, in every MoE block the student's routing distribution over the proto
 ``p = softmax(cos(h_S, P) / tau)``, is pulled toward the teacher's
 ``q = softmax(cos(h_T, P) / tau)`` by ``align_lam * KL(q || p)`` (soft labels;
 ``q`` is a fixed target).  With ``align_loss_type="mse"`` the loss instead averages
-the squared L2 distance between score vectors over tokens, without temperature
-scaling.  ``hard_ce`` uses the teacher's top-1 expert as the target for the
+the squared L2 distance between score vectors over tokens.  ``centered_mse``
+subtracts each vector's mean over experts before computing that squared L2
+distance, and ``centered_l1`` computes the L1 distance after the same per-token
+centering.  None of these score-regression objectives use temperature scaling.
+``hard_ce`` uses the teacher's top-1 expert as the target for the
 temperature-scaled student scores.  Diagnostics still report KL in all modes.
 ``P`` is the block's ``cluster_centers``: both passes
 use the same ``P`` and it is never detached, so it receives the alignment
@@ -76,7 +79,7 @@ CLEAN_ROUTE_SCHEDULE_KEYS = ("align_start_step", "align_warmup_steps")
 CLEAN_ROUTE_OPTIONAL_KEYS = ("align_block_reduction", "align_loss_type")
 CONTRASTIVE_SOURCES = ("student", "teacher")
 ALIGN_BLOCK_REDUCTIONS = ("sum", "mean")
-ALIGN_LOSS_TYPES = ("kl", "mse", "hard_ce")
+ALIGN_LOSS_TYPES = ("kl", "mse", "centered_mse", "centered_l1", "hard_ce")
 # The conference block sends the dropped class label to the unconditional expert.
 UNCOND_LABEL = 1000
 # Diagnostics bin the student's sigma into this many equal-width bins on [0, 1].
@@ -371,7 +374,7 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             or self.contrastive_source == "teacher"
             or self.align_loss_type == "hard_ce"
         )
-        need_cosines = self.keep_cosines or self.align_loss_type == "mse"
+        need_cosines = self.keep_cosines or self.align_loss_type in ("mse", "centered_mse", "centered_l1")
         self._teacher = {
             "log_q": log_q,
             "indices": indices if need_indices else None,
@@ -451,11 +454,20 @@ class SparseMoeBlock(ConferenceSparseMoeBlock):
             kl_per_token = self._alignment_kl(log_p, teacher)
             kl = kl_per_token.mean()
             align_obj = kl
-        elif self.align_loss_type == "mse":
+        elif self.align_loss_type in ("mse", "centered_mse", "centered_l1"):
             teacher_cosines = teacher["cosines"]
             if teacher_cosines is None or teacher_cosines.shape != cosines.shape:
-                raise RuntimeError("clean_route MSE alignment requires aligned teacher cosines")
-            align_obj = (cosines - teacher_cosines).square().sum(dim=1).mean()
+                raise RuntimeError("clean_route score alignment requires aligned teacher cosines")
+            if self.align_loss_type == "centered_mse":
+                student_centered = cosines - cosines.mean(dim=1, keepdim=True)
+                teacher_centered = teacher_cosines - teacher_cosines.mean(dim=1, keepdim=True)
+                align_obj = (student_centered - teacher_centered).square().sum(dim=1).mean()
+            elif self.align_loss_type == "centered_l1":
+                student_centered = cosines - cosines.mean(dim=1, keepdim=True)
+                teacher_centered = teacher_cosines - teacher_cosines.mean(dim=1, keepdim=True)
+                align_obj = (student_centered - teacher_centered).abs().sum(dim=1).mean()
+            else:
+                align_obj = (cosines - teacher_cosines).square().sum(dim=1).mean()
             if self._record_diagnostics:
                 with torch.no_grad():
                     log_p = F.log_softmax(cosines.detach() / self.align_temperature, dim=1)

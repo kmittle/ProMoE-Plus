@@ -242,10 +242,11 @@ echo "GPUs: ${GPU_IDS} (eval: ${EVAL_GPU})" | tee -a "$LOG"
 echo "Steps: ${STEP_LIST_STR}" | tee -a "$LOG"
 echo "============================================================" | tee -a "$LOG"
 
-# Once a checkpoint beyond 300K exists on resume, skip the 300K training loop
-# entry; the 500K phase below still verifies valid 300K metrics exist.
+# A post-300K phase rechecks the saved 300K metrics before continuing.
+# If 300K is the only phase it must handle incomplete evaluations itself,
+# even when PROMOE_PIN_RESUME_CHECKPOINT=1.
 RESUMING_AFTER_300K=0
-if [[ "$RESUME" == 1 ]] && {
+if [[ "$RESUME" == 1 ]] && (( NUM_ALL_STEPS > 1 )) && {
     [[ "$PIN_RESUME" == 1 ]] ||
         "$PYTHON" scripts/_resume_checkpoint_step.py "${OUTPUT_BASE}/checkpoints" 300001 "$ORIG_NUM_STEPS" >/dev/null 2>&1
 }; then

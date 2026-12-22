@@ -1,0 +1,8 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_lam0p005
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_lam0p005.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与无条件分流、静态原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19，B 规模 {e, h, Δσ} KL 母版）。
+
+核心改动 / Core changes（相对直接对照）:
+1. KL 权重 10 倍对数搜索（×10 档）/ KL weight sweep。仅将 `clean_route_config.align_lam` 从 `0.0005` 改为 `0.005`。保留 `align_temperature: 0.07`，从第 0 步启用，无延迟或预热。本批两档与 12-19 母版、12-21 `no_align` 组成 4 点对照 {0, 0.00005, 0.0005, 0.005}。
+2. 矫正器与对齐 / Corrector and alignment。沿用全空类速度正反推、六档步距、`reference_time_mode: delta_sigma` 和隐藏维 256。`align_detach_base: true` 与默认 `detach_inputs: true` 使 KL 梯度只更新矫正器。实际路由和门控仍用 s + δ。
+3. 训练与评估 / Training and evaluation。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。使用 `corr_reference_velocity: cfg` 采样 250 步，CFG 1.0 和 1.5 各评 50K。仅当 300K 两档 FID 分别严格低于 30.86 和 9.73 时从自身检查点续训至 500K 并再次评估，恢复时复核门控。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_lam0p005/。

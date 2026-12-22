@@ -10,10 +10,14 @@ correction ``delta`` of the routed-expert scores:
 * ``c``: the sample's conditioning ``t_emb + y_emb`` (the adaLN input);
 * ``r``: the timestep embedding of the reference's noise level ``sigma_ref``.
 
-The backbone inputs are detached. Optional ``use_token_input`` adds a projection
-of the detached current token. Optional ``use_reference_dwconv`` learns a
-depthwise residual on the detached reference patch embeddings before adding
-position embeddings.
+The backbone inputs are detached by default (``detach_inputs: True``); setting
+``detach_inputs: False`` keeps the autograd graphs on the active corrector
+inputs (``e``, ``s``, ``c``, ``r`` in ``sigma_ref`` mode, and ``h``) so
+corrector gradients flow back into the backbone while auxiliary
+reference-generation passes remain under ``no_grad``. Optional
+``use_token_input`` adds a projection of the current token (detached unless
+``detach_inputs: False``). Optional ``use_reference_dwconv`` learns a depthwise
+residual on the reference patch embeddings before adding position embeddings.
 Optional ``use_reference_embedding``, ``use_score_input``, ``use_condition_input``
 and ``use_reference_sigma_input`` (all True by default) mask the corresponding
 entire input with zeros in training and sampling. The projections and their
@@ -408,6 +412,7 @@ def parse_corr_router_config(corr_router_config):
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
         "reference_velocity_use_corrector", "previous_state_null_class",
         "gate_score_source", "gate_delta_bound", "reference_time_mode",
+        "detach_inputs",
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
@@ -469,6 +474,7 @@ def parse_corr_router_config(corr_router_config):
         ("use_condition_input", True), ("use_reference_sigma_input", True),
         ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
         ("reference_velocity_use_corrector", True), ("previous_state_null_class", False),
+        ("detach_inputs", True),
     ):
         value = config.get(name, default)
         if not isinstance(value, bool):
@@ -680,6 +686,7 @@ class CorrRouterBlockMixin:
     last_corr_extrema = None
     gate_score_source = "corrected"
     gate_delta_bound = None
+    detach_inputs = True
 
     @property
     def _corr_context(self):
@@ -709,7 +716,7 @@ class CorrRouterBlockMixin:
                          *, use_condition_input=True, use_reference_sigma_input=True,
                          delta_bound=None, delta_zero_mean=False, use_token_input=False,
                          gate_score_source="corrected", gate_delta_bound=None,
-                         reference_time_mode="sigma_ref"):
+                         reference_time_mode="sigma_ref", detach_inputs=True):
         if self.router_weight_mode != "identity":
             raise ValueError("corr_router needs router_weight_mode: identity (the gate is the corrected score)")
         if self.phase_metric is not None:
@@ -725,6 +732,8 @@ class CorrRouterBlockMixin:
         gate_delta_bound = _validate_optional_positive_bound(gate_delta_bound, "gate_delta_bound")
         if gate_delta_bound is not None and gate_score_source != "decoupled":
             raise ValueError("corr_router_config.gate_delta_bound requires gate_score_source: decoupled")
+        if not isinstance(detach_inputs, bool):
+            raise ValueError("corr_router_config.detach_inputs must be a boolean")
         # Built inside fork_rng and initialised from ``generator``: adding the
         # corrector leaves the global RNG, and with it every later draw,
         # exactly as the conference model leaves it.
@@ -742,6 +751,7 @@ class CorrRouterBlockMixin:
         self.corrector.reset_parameters(generator)
         self.gate_score_source = gate_score_source
         self.gate_delta_bound = gate_delta_bound
+        self.detach_inputs = detach_inputs
 
     def set_corr_context(self, context, record=False):
         """Enter a pass with corrector inputs ``context`` (a dict built by the model), or leave it (``None``)."""
@@ -795,7 +805,8 @@ class CorrRouterBlockMixin:
             if corrector_batch_limit is None:
                 correction_context = context
                 if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
-                    correction_context = {**context, "hidden_tokens": conditional_tokens.detach()}
+                    hidden_tokens = conditional_tokens.detach() if self.detach_inputs else conditional_tokens
+                    correction_context = {**context, "hidden_tokens": hidden_tokens}
                 if use_decoupled_gate:
                     delta, gate_delta = self._correction_for_images(
                         cos_sim,
@@ -822,9 +833,12 @@ class CorrRouterBlockMixin:
                     corr_cos = cos_sim[:prefix_token_count]
                     correction_context = context
                     if isinstance(self.corrector, RoutingCorrector) and self.corrector.token_proj is not None:
+                        hidden_tokens = conditional_tokens[:prefix_token_count]
+                        if self.detach_inputs:
+                            hidden_tokens = hidden_tokens.detach()
                         correction_context = {
                             **context,
-                            "hidden_tokens": conditional_tokens[:prefix_token_count].detach(),
+                            "hidden_tokens": hidden_tokens,
                         }
                     if use_decoupled_gate:
                         corr_delta, corr_gate_delta = self._correction_for_images(
@@ -970,7 +984,7 @@ class CorrRouterBlockMixin:
             kwargs["return_gate"] = True
         return self.corrector(
             reference_embed,
-            cos_sim.detach(),
+            cos_sim.detach() if self.detach_inputs else cos_sim,
             sample_hidden_cond,
             hidden_tokens=context.get("hidden_tokens"),
             **kwargs,
@@ -1158,6 +1172,7 @@ class DiT(nn.Module):
                 gate_score_source=settings["gate_score_source"],
                 gate_delta_bound=settings["gate_delta_bound"],
                 reference_time_mode=settings["reference_time_mode"],
+                detach_inputs=settings["detach_inputs"],
             )
         self.skip_intervals = settings["skip_intervals"]
         self.no_reference_prob = settings["no_reference_prob"]
@@ -1170,6 +1185,7 @@ class DiT(nn.Module):
         self.gate_score_source = settings["gate_score_source"]
         self.gate_delta_bound = settings["gate_delta_bound"]
         self.reference_time_mode = settings["reference_time_mode"]
+        self.detach_inputs = settings["detach_inputs"]
         # [reference images, prototype-routed images, summed sigma_ref - sigma
         # of the reference images] of the latest training step, for train.py.
         self.last_corr_reference = None
@@ -1255,9 +1271,13 @@ class DiT(nn.Module):
         # low-precision copy whatever the grad mode, and a copy cast under
         # no_grad would cut the weight's gradient in every later use.
         if self.corr_ref_dwconv is None:
-            reference_embed = (self.x_embedder(reference_x0) + self.pos_embed).detach()
+            reference_embed = self.x_embedder(reference_x0) + self.pos_embed
+            if self.detach_inputs:
+                reference_embed = reference_embed.detach()
         else:
-            patch_ref = self.x_embedder(reference_x0).detach()
+            patch_ref = self.x_embedder(reference_x0)
+            if self.detach_inputs:
+                patch_ref = patch_ref.detach()
             batch, seq_len, hidden_size = patch_ref.shape
             grid_h = reference_x0.shape[-2] // self.patch_size
             grid_w = reference_x0.shape[-1] // self.patch_size
@@ -1268,7 +1288,9 @@ class DiT(nn.Module):
             reference_embed = patch_ref + dw_out + self.pos_embed
         if self.reference_time_mode == "sigma_ref":
             # Keep the original expression unchanged for the default mode.
-            reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS).detach()
+            reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS)
+            if self.detach_inputs:
+                reference_sigma_embed = reference_sigma_embed.detach()
         else:
             if timestep is None:
                 raise ValueError(f"corr_router {self.reference_time_mode} reference time needs the current timestep")
@@ -1292,7 +1314,7 @@ class DiT(nn.Module):
                 reference_sigma_embed = torch.cat((positional, normalized), dim=1).to(dtype=c.dtype).detach()
         context = {
             "reference_embed": reference_embed,
-            "condition": c.detach(),
+            "condition": c.detach() if self.detach_inputs else c,
             "reference_sigma_embed": reference_sigma_embed,
             "has_reference": has_reference,
             "is_null_reference": is_null_reference,
@@ -1300,6 +1322,7 @@ class DiT(nn.Module):
         }
         if (
             partition is not None and partition.has_cond and self.corr_ref_dwconv is None
+            and not reference_embed.requires_grad
             and reference_embed.is_cuda and torch.is_autocast_enabled("cuda")
             and all(
                 type(block.corrector) is RoutingCorrector

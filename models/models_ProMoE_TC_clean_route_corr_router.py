@@ -10,8 +10,11 @@ blocks also carry the corr_router corrector (models_ProMoE_TC_corr_router.py):
   below two non-empty clusters) could not stop that;
 * the student routes, weights its experts and groups its contrastive clusters
   by the corrected scores ``s + delta``. The alignment loss uses these scores
-  for KL (default), squared L2 regression or hard-label cross-entropy.
-  For all three losses, ``align_detach_correction: True`` uses ``s + stop_grad(delta)``
+  for KL (default), raw or centered squared L2 regression, centered L1
+  regression, or hard-label cross-entropy. ``centered_mse`` and ``centered_l1``
+  center the student and teacher scores over experts per token only for
+  alignment. Routing and gates retain their scores.
+  For all objectives, ``align_detach_correction: True`` uses ``s + stop_grad(delta)``
   and ``align_detach_base: True`` uses ``stop_grad(s) + delta`` for alignment only.
   The flags are mutually exclusive and keep the FM routing path differentiable.
 * a training step runs the corr_router reference passes, then the teacher
