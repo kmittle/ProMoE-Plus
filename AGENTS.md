@@ -102,7 +102,7 @@ The [2026-12-19 B/L controls](scripts/_run_times/2026_12_19/commands.md) use
 `ProMoE_TC_{B,L}_clean_route_corr_router` with a real clean teacher at `t=0`,
 `align_detach_base: true` and KL weight `0.0005` at temperature `0.07` from step 0.
 Both scales compare `ref_token_only` (`e, h`) with `ref_token_delta_sigma`
-(`e, h, Δσ`). The latter is the parent for the December 21 and 22 ablations.
+(`e, h, Δσ`). The latter is the parent for the December 21, 22 and 24 ablations.
 
 - `s1_null + drop1p0 + ref_vel_no_corr` uses null-class velocity for both
   rollback (`previous_state_null_class: true`) and clean estimation
@@ -151,6 +151,15 @@ until the optimal B-scale alignment weight is chosen). By explicit user request,
 `scripts/_run_times/2026_12_22/commands.md` appends a second standalone Markdown
 table listing currently running L-scale experiments that can be stopped to free
 GPUs.
+
+### 2026-12-24 paper experiments
+
+The [first three launchers](scripts/_run_times/2026_12_24/commands.md) resume
+the original L runs. P4 is a fresh four-GPU B ablation of the December 19
+three-input KL control. `previous_state_mode: same_noise` reuses the sample's
+clean latent and noise in place of the S1 velocity prediction. Set the S1-only
+`previous_state_null_class` flag to `false`. Keep the null-class S2 estimate
+under `no_grad`, detached corrector inputs and CFG-fused sampling unchanged.
 
 ### Evaluation and resume rules
 

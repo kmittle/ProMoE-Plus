@@ -1,5 +1,15 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## 三输入矫正器能否省去 S1 模型速度回推（2026-12-24）
+
+[12 月 24 日 P4](../../scripts/_run_times/2026_12_24/commands.md) 用 [12 月 19 日 B 规模 `ref_token_delta_sigma`](../../scripts/_run_times/2026_12_19/commands.md) 作对照。仅将训练期 S1 改为 `previous_state_mode: same_noise`，相应关闭只对 S1 速度前向生效的 `previous_state_null_class`。S2 仍在 `no_grad` 下用空类速度估计干净图，保留输入 detach、真实干净图教师、KL 和推理时的 CFG 融合速度。
+
+同一对 `(z, ε)` 在两个不同噪声水平的插值满足 `(x_prev − x_σ) / Δσ = ε − z`，差商恰为训练目标。推理时上一步来自模型轨迹。矫正器只能看到经 S2 处理的参考嵌入，目标信息能否经此路径影响生成质量需要实测。该对照检验上一步的构造方式，两组均停止参考生成的梯度。
+
+[10 月 27 日](../../scripts/_run_times/2026_10_27/commands.md) 的四输入版本有 50% 的条件样本参考置零。按[看板](https://video-generation-wulanchabu.oss-cn-wulanchabu.aliyuncs.com/yujie/projects/promoe_plus/index.html)的 300K CFG 1.0 / 1.5 结果，旧版带 KL 时同噪声插值的 FID 为 220.40 / 289.36，速度回推为 28.62 / 8.17。同噪声插值在 299,430–300,000 步的 58 个日志点上，纯矫正器与带 KL 的平均 FM MSE 分别为 0.7321 和 0.7444。原速度回推组的看板日志仅保留 500K 末段，无法从中算出同窗口的 MSE 差值。
+
+新实验与三输入正式方法在 300K 比较双档 FID（正式方法 16.75 / 6.33）、IS 和专家负载。用两组原始 `training.log` 的相同步数记录比较 `mse_loss`、`corr_router_gate_mean` 和 `corr_router_delta_abs`。若训练 MSE 下降而真实采样 FID 恶化，结果支持模型利用了推理时缺失的训练信号。只在相同硬件上比较单步耗时。
+
 ## XL 单机 1×8 与双机 2×4 共用启动链（2026-12-22）
 
 沿用 12 月 16 日两份 XL 实验的配置、标准 v2 checkpoint 和输出桶。

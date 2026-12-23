@@ -1,0 +1,10 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_ref_token_delta_sigma_same_noise
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_ref_token_delta_sigma_same_noise.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与空类分流、原型余弦路由、共享专家与路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19）。
+
+核心改动 / Core changes（相对 12 月 19 日三输入矫正器）
+
+1. 同噪声插值 / Same-noise interpolation。仅替换训练期构造上一步的 S1。正式方法用空类模型速度回推 x_prev = x_σ + Δσ·vθ(x_σ, σ, ∅)。本组设 previous_state_mode: same_noise，复用当前样本的干净 latent z 和同一份噪声 ε，令 x_prev = (1−σ_prev)z + σ_prev·ε。跳过 S1 前向，因此同时关闭只对该前向生效的 previous_state_null_class。沿用六档步距和 σ_prev ≤ 1 的截断。
+2. 检验目标泄漏 / Target leakage hypothesis。Δσ = σ_prev − σ > 0 时，两点的差商 (x_prev − x_σ) / Δσ 恰好等于 FM 目标 ε − z。推理时无法获得这条真值轨迹。矫正器只接收 S2 估计图的嵌入，需用真实采样指标检验这种训练信号的影响。两组都保留 no_grad。
+3. 其余机制 / Shared settings。S2 以空类速度计算 x̂₀ = x_prev − σ_prev·vθ(x_prev, σ_prev, ∅)，保留 drop1p0、ref_vel_no_corr 和 t=1000 零参考。三输入 {e, h, Δσ} 仍 detach，选路和门控使用 s + δ。干净图教师在 t=0 提供 KL 目标，权重 5e-4、温度 0.07、align_detach_base: true。
+4. 对照与评估 / Evaluation。4 卡从零训练，batch 256，seed 0，lr 1e-4。与母版在 300K 比较 CFG 1.0 / 1.5 的 FID、IS 和专家利用率。采样用 CFG 融合速度，250 步，每档 50K。仅当两档 FID 分别严格低于 30.86 和 9.73 时续训自身至 500K 并复评，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_ref_token_delta_sigma_same_noise/。
