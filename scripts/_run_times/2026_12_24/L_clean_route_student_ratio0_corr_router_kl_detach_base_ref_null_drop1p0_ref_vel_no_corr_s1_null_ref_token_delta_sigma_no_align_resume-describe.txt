@@ -1,0 +1,10 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_resume
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件分流、原型余弦路由、共享专家和路由对比学习）。直接对照 / Parent: 12 月 19 日 L ref_token_delta_sigma 完整方法。
+原实验 / Original run: scripts/_run_times/2026_12_22/L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align.sh
+
+核心改动与续跑说明 / Core changes and resume
+1. 纯矫正器 / Corrector only。相对完整方法仅将 align_lam 设为 0.0，保留默认 detach_inputs: true。干净图教师只提供诊断，Flow Matching 通过门控训练矫正器。与 P1 比较显式对齐的作用，与 P3 比较输入截断的作用。
+2. 原目录恢复 / Resume in place。中断前记录到 108,690 步，从本实验最新合格检查点继续。保留三输入 {e, h, Δσ}、全空类速度正反推和学生路由对比学习。
+3. 双档评估 / Evaluation。4 卡，corr_reference_velocity: cfg，250 步采样，300K 和 500K 均评估 CFG 1.0 / 1.5 各 50K 张。300K 两档 FID 和 IS 均有效后续至 500K 并复评，无 300K FID 停机门槛。
+输出目录 / Output: outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align/
