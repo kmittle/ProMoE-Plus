@@ -1,3 +1,11 @@
 | 实验描述 | git分支 | 启动命令 | 输出位置 |
 |---|---|---|---|
 | XL 主线 · 三输入 {e, h, Δσ} 极简矫正器 + clean 教师 KL（无 300K 停机门槛，双机 2×4 自动配对，两台 4 卡节点各执行一次，同/跨 DLC 作业通用，8 卡） | repa | PROMOE_JOB_SCOPE=xl_delta_sigma bash scripts/_run_times/2026_12_23/XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma.sh --auto | outputs/ProMoE_TC_XL_clean_route_corr_router/004_ProMoE_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma/ |
+| B 续跑 P1 · 三输入 {e, h, Δσ} KL 权重 ÷10 档（align_lam=0.00005）· 297,590 步中断，续训补齐 300K/500K 与四点 KL 搜索（4 卡） | repa | bash scripts/_run_times/2026_12_23/B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_lam0p00005_resume.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_align_lam0p00005/ |
+| B 续跑 P2 · 三输入 {e, h, Δσ} 纯矫正器关闭输入 detach（align_lam=0.0, detach_inputs=false）· 275,940 步中断，续训补齐 300K/500K 对照（4 卡） | repa | bash scripts/_run_times/2026_12_23/B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach_resume.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_align_no_input_detach/ |
+
+| 可停止实验 | 当前进度 | 建议操作 | 可停止原因 |
+|---|---|---|---|
+| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_no_ref_sigma_no_cond | 300K 双档已完评（5.14 / 6.02，IS 153.12 / 284.18），续训 500K 中（370K） | 立即停止（释放 4 卡） | 仅参考图 {e} 的 300K 消融起点已完整留底，无需续训 500K |
+| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score_token_input | 300K 双档已完评（92.45 / 68.56，IS 17.69 / 35.59），已于 21:43 停止 | 确认已停（无需续跑） | 旧版过渡输入 {e, h, c, σ_ref} 300K 已确认训崩且脚本无 300K 门控，继续续训 500K 纯浪费算力 |
+| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_no_score | 300K 双档已完评（5.73 / 5.55，IS 142.81 / 275.09），已于 22:04 停止（381K） | 确认已停（无需续跑） | 12-17 同批旧版过渡输入 {e, c, σ_ref} 300K 趋势已完整留底，无需续训 500K |
