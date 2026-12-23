@@ -146,8 +146,8 @@ Row 6 matches the December 21 B `ref_token_delta_sigma_no_align` settings
 for the corrector and alignment. Row 7 matches row 5.
 
 Rows 5 and 7 allow FM gradients through `δ` into `x_embedder` via `e` and
-earlier DiT blocks via `h` (a KL-enabled `no_input_detach` ablation is deferred
-until the optimal B-scale alignment weight is chosen). By explicit user request,
+earlier DiT blocks via `h`. December 24 P7 tests the B counterpart with KL.
+By explicit user request,
 `scripts/_run_times/2026_12_22/commands.md` appends a second standalone Markdown
 table listing currently running L-scale experiments that can be stopped to free
 GPUs.
@@ -161,6 +161,17 @@ clean latent and noise in place of the S1 velocity prediction. Set the S1-only
 `previous_state_null_class` flag to `false`. Keep the null-class S2 estimate
 under `no_grad`, detached corrector inputs and CFG-fused sampling unchanged.
 
+Keep P5–P7 in a separate four-column table in the same `commands.md` for
+copying. Each starts fresh on four GPUs and changes one field in the
+same-scale December 19 `ref_token_delta_sigma` control (KL weight 0.0005).
+
+- P5 (B) and P6 (L) set only `clean_route_config.teacher_input: estimated_null`.
+  The class-conditioned teacher at t=0 consumes the same null-class S2 estimate
+  as the student, before the student's endpoint mask. No XL arm is scheduled.
+- P7 (B) sets only `corr_router_config.detach_inputs: false`. Keep the clean
+  teacher and `align_detach_base: true`. KL and FM can reach the backbone
+  through the corrector's inputs. Both reference passes stay under `no_grad`.
+
 ### Evaluation and resume rules
 
 Fresh B/L runs use four GPUs and new XL runs default to eight. Preserve
@@ -173,7 +184,7 @@ steps with `corr_reference_velocity: cfg`. Evaluate CFG 1.0 and 1.5 with
 | Experiment | Action after valid 300K FID and IS at both CFGs |
 |---|---|
 | B unless explicitly exempted | Continue to 500K only if CFG 1.0 FID < 30.86 **and** CFG 1.5 FID < 9.73. |
-| December 19 L `ref_token_only` and `ref_token_delta_sigma` | Continue only if CFG 1.0 FID < 14.29. Both family scripts set `CFG1_300K_FID_GATE_LIMIT="14.29"`. |
+| December 19 L `ref_token_only` and `ref_token_delta_sigma`, December 24 L `estimated_null` (P6) | Continue only if CFG 1.0 FID < 14.29. Set `CFG1_300K_FID_GATE_LIMIT="14.29"`. |
 | L `ref_token_delta_sigma_no_align` and `ref_token_delta_sigma_no_align_no_input_detach` | Continue the same run to 500K without a FID threshold and evaluate both CFGs again. Use `num_steps: 500001` and `step_list_for_sample: [300000, 500000]`. |
 | Earlier L/XL runs with a 500K phase and no configured limit | Continue the same run to 500K and evaluate both CFGs again. |
 

@@ -542,8 +542,9 @@ OpenAI evaluator. It must beat the canonical ProMoE-TC baseline's 300K FID (30.8
 CFG 1.5) at **both** CFG values; a candidate that fails is abandoned on the spot and never continued to 500K. Only a
 gate-passing arm earns 500K plus routing/expert-specialization analysis. Corollaries that
 matter when writing scripts:
-- L/XL require valid 300K FID and IS at CFG 1.0 and 1.5. Only the two
-  2026-12-19 L semantic scripts set `CFG1_300K_FID_GATE_LIMIT="14.29"`.
+- L/XL require valid 300K FID and IS at CFG 1.0 and 1.5. The two
+  2026-12-19 L semantic scripts and the [2026-12-24 L `estimated_null` arm](scripts/_run_times/2026_12_24/commands.md)
+  set `CFG1_300K_FID_GATE_LIMIT="14.29"`.
   They require CFG 1.0 FID < 14.29 before any later phase, including on
   resume with saved checkpoints. CFG 1.5 has no performance threshold.
   Legacy L/XL scripts leave the limit unset and continue to 500K after

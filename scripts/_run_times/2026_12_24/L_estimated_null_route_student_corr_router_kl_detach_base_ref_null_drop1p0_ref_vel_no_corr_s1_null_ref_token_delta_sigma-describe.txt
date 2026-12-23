@@ -1,0 +1,9 @@
+实验 / Experiment: L_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma.yaml
+基线 / Baseline: 基础 ProMoE-TC L（条件与空类分流、原型余弦路由、共享专家、路由对比学习）。直接对照 / Parent: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19）。
+
+核心改动 / Core changes（相对同规模三输入正式方法）
+
+1. 估计教师 / Shared estimate。仅将 clean_route_config.teacher_input 从 clean 改为 estimated_null。S1 用空类速度回推上一步，S2 用空类速度估计干净图。师生共用同一份 S2 估计，教师在 t=0 以真实类别、未经矫正的路由产生目标。t=1000 时仅学生参考置零，教师仍获得完整估计。
+2. 对照设置 / Matched control。参考生成和教师均在 no_grad 下运行。矫正器仍接收截断梯度的 {e, h, Δσ}，选路和门控使用 s + δ。KL 在 sg(s) + δ 上计算，保留 align_detach_base: true、权重 0.0005、温度 0.07。与 L 规模 clean 教师在相同步数比较 FID、IS 和专家利用率。
+3. 训练与评估 / Protocol。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 和 500K 均使用 CFG 融合速度采样 250 步，CFG 1.0、1.5 各评 50K。300K 双档 FID、IS 均有效且 CFG 1.0 FID 严格低于 14.29（CFG 1.5 不设阈值）时，从自身检查点续训至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma/。

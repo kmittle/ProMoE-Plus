@@ -1,0 +1,9 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_input_detach
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_input_detach.yaml
+基线 / Baseline: 基础 ProMoE-TC B（条件与空类分流、原型余弦路由、共享专家、路由对比学习）。直接对照 / Parent: B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma（2026-12-19）。
+
+核心改动 / Core changes（相对同规模三输入正式方法）
+
+1. 关闭矫正器输入截断 / Input gradients。仅设置 corr_router_config.detach_inputs: false，保留 clean 教师和 KL。FM 和 KL 梯度均可经 δ 的输入 e、h 回传到 x_embedder 和前序 DiT 层。Δσ 仍为固定正余弦编码，S1、S2 和教师前向仍在 no_grad 下运行。
+2. 保留 KL 对原始分数的截断 / Detached KL base。align_detach_base: true 使 KL 仍在 sg(s) + δ 上计算，权重 0.0005、温度 0.07。真实选路和门控仍用 s + δ。与正式方法、no_align 和 no_align_no_input_detach 在相同步数构成 KL 开关 × 输入 detach 开关的 B 规模 2×2 对照。
+3. 训练与评估 / Protocol。4 卡从零训练，全局 batch 256，seed 0，lr 1e-4。300K 和 500K 均使用 CFG 融合速度采样 250 步，CFG 1.0、1.5 各评 50K。300K 双档 FID、IS 均有效且两档 FID 分别严格低于 30.86 和 9.73 时，从自身检查点续训至 500K，恢复时复核。输出写入 outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_no_input_detach/。

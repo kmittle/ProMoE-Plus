@@ -1,5 +1,14 @@
 # design-todo：ProMoE_TC 改进计划（MoE 主线）
 
+## 三输入矫正器的估计教师与 KL 下的输入截断（2026-12-24）
+
+[12 月 24 日启动表的第二张表](../../scripts/_run_times/2026_12_24/commands.md#L8)单列三组四卡从零训练的实验。直接对照为 [12 月 19 日](../../scripts/_run_times/2026_12_19/commands.md)同规模的 `ref_token_delta_sigma`，保留 KL 权重 0.0005 和温度 0.07。
+
+- P5（B）、P6（L）仅改 `teacher_input: estimated_null`。教师使用学生端点掩码之前的空类 S2 估计图，在 t=0 以真实类别计算路由目标。分别在 B、L 内与真实干净图教师比较同一步数、同一 CFG 的 FID 和 IS，检验教师替换的影响是否随规模改变。本批不加 XL。
+- P7（B）仅改 `detach_inputs: false`。保留真实干净图教师和 `align_detach_base: true`。与正式方法、12 月 21 日 `no_align`、12 月 22 日 `no_align_no_input_detach` 共同构成 KL × 输入截断的 2×2 对照。比较生成质量、活跃专家数和逐层最忙专家占比。
+
+300K 两档 CFG 各评 50K。双档 FID、IS 有效后，B 要求两档 FID 分别严格低于 30.86、9.73，L 仅要求 CFG 1.0 FID 严格低于 14.29。达标后从各自检查点续训至 500K 并复评，恢复时复核。
+
 ## 三输入矫正器能否省去 S1 模型速度回推（2026-12-24）
 
 [12 月 24 日 P4](../../scripts/_run_times/2026_12_24/commands.md) 用 [12 月 19 日 B 规模 `ref_token_delta_sigma`](../../scripts/_run_times/2026_12_19/commands.md) 作对照。仅将训练期 S1 改为 `previous_state_mode: same_noise`，相应关闭只对 S1 速度前向生效的 `previous_state_null_class`。S2 仍在 `no_grad` 下用空类速度估计干净图，保留输入 detach、真实干净图教师、KL 和推理时的 CFG 融合速度。
@@ -21,7 +30,7 @@
 
 ## B/L 规模三输入矫正器的输入截断、仅去均值 MSE/L1 与 B KL 权重 10 倍对数搜索（2026-12-22）
 
-[12 月 22 日启动表](../../scripts/_run_times/2026_12_22/commands.md)按研究重要性排定五组 B 规模实验和两组 L 规模实验。第 1、2 组验证去均值 MSE / L1 的度量无关性，第 3、4 组在 B 规模做 KL 权重 `×10 / ÷10` 寻优，第 5–7 组比较 B/L 纯矫正器的输入截断。完整 KL 下关闭输入 detach 待最优 KL 权重确定后再补。
+[12 月 22 日启动表](../../scripts/_run_times/2026_12_22/commands.md)按研究重要性排定五组 B 规模实验和两组 L 规模实验。第 1、2 组验证去均值 MSE / L1 的度量无关性，第 3、4 组在 B 规模做 KL 权重 `×10 / ÷10` 寻优，第 5–7 组比较 B/L 纯矫正器的输入截断。完整 KL 下关闭输入 detach 的 B 规模对照已列入 12 月 24 日 P7。
 
 | 顺序 | 规模与配置后缀 | 直接对照 | 相对母版的改动 |
 |---|---|---|---|
