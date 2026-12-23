@@ -16,7 +16,8 @@
 
 ## 历史归档（非当前主线，仅供参考）
 
-- **[`archive/`](archive/)** — 早期探索路线的设计笔记与未实施草案
+- **[`archive/`](archive/)** — 早期探索路线的设计笔记、已落地实现计划与未实施草案
+  - [`archive/multinode-2x4-implementation-plan.md`](archive/multinode-2x4-implementation-plan.md)：XL 2×4 多机多卡训练与采样实现计划 v4（已于 commit `22673bbb` 落地，操作说明见 [`guides/ProMoE-REPA.md`](guides/ProMoE-REPA.md#xl-2x4)）。
   - [`archive/contrastive-label-smoothing.md`](archive/contrastive-label-smoothing.md)：LS-Reg（`lsreg`）自适应对比标签平滑设计与实验矩阵。
   - [`archive/load-balance-design.md`](archive/load-balance-design.md)：显式负载均衡（`lbcontra` / `lossfree`）设计笔记。
   - [`archive/shared-expert-augmentation-plan.md`](archive/shared-expert-augmentation-plan.md)：共享专家增强（`dagfuse_shared`）实现计划 v2。
