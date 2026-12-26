@@ -1,4 +1,4 @@
-"""Resident XL controller entrypoint. Both agents run the same dated wrapper."""
+"""Resident L/XL controller entrypoint. Both agents run the same dated wrapper."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -26,14 +26,16 @@ else:
 FORWARD = {
     "PROMOE_RESUME", "PROMOE_PIN_RESUME_CHECKPOINT", "PROMOE_RUN_ID",
     "PROMOE_DDP_COMM_HOOK", "PROMOE_DDP_BUCKET_CAP_MB", "PROMOE_HW_MONITOR", "PROMOE_DIST_TIMEOUT_SEC",
-    "PROMOE_LATENT_PATH", "PROMOE_ALLOW_LOCAL_FALLBACK", "CFG1_300K_FID_GATE_LIMIT",
+    "PROMOE_DATALOADER_TIMEOUT_SEC", "PROMOE_LATENT_PATH", "PROMOE_ALLOW_LOCAL_FALLBACK",
+    "CFG1_300K_FID_GATE_LIMIT",
 }
 DLC_RANKS = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "TORCHELASTIC_USE_AGENT_STORE",
              "GROUP_RANK", "ROLE_RANK", "ROLE_WORLD_SIZE")
 
 
 def ssh_command(peer, root, wrapper_rel, master, port, session, env):
-    forwarded = {k: v for k, v in env.items() if k in FORWARD or k.startswith("NCCL_")}
+    forwarded = {k: v for k, v in env.items()
+                 if k in FORWARD or k.startswith(("NCCL_", "TORCH_NCCL_", "TORCH_FR_"))}
     forwarded.update(PROMOE_NNODES="2", PROMOE_TWO_NODE_MODE="1", NODE_RANK="1",
                      MASTER_ADDR=master, MASTER_PORT=str(port), PROMOE_SESSION_ID=session)
     command = ["env", *(f"{k}={v}" for k, v in forwarded.items()), "bash", wrapper_rel]

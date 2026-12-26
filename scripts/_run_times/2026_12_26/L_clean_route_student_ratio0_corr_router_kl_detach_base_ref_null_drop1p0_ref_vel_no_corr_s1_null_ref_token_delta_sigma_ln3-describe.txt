@@ -1,0 +1,10 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3.yaml
+基线 / Baseline: 基础 ProMoE-TC L 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接对照 / Parent: 12 月 19 日的 L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma。
+
+核心改动 / Core changes
+1. P1 · 三输入 / Three inputs。矫正器读取参考图嵌入、当前层 token 和相对步距（use_token_input: true）。与本批次 P2 的同规模对照仅在 use_token_input 上不同。两组均沿用 detach_inputs: true 的默认值，屏蔽原始路由分数和当前条件输入，保留真实干净图教师和空类速度正反推。Top-1 选择和门控均使用原始分数加矫正量。
+2. 三阶段归一化 / Three-stage LayerNorm。input_norm、hidden_norm、post_act_norm 均为 layernorm（eps=1e-6）。参考图嵌入、当前层 token 和相对步距正余弦编码分别在投影前做无仿射 LayerNorm。相对步距编码（reference_time_mode: delta_sigma）按批次归一化一次，供各层共享。各路投影相加后，SiLU 前的 LayerNorm 使用可学习缩放和偏置，初值分别为 1 和 0。SiLU 后、输出线性层前使用无仿射 LayerNorm。主干 qk_norm: false，align_detach_base: true，KL 权重 0.0005、温度 0.07，路由对比损失权重 1.0。
+3. 双机 / Two nodes。P1 与 P2 均用 2×4 八卡互相对照，区别于 12 月 19 日的单机四卡。两机分别以 PROMOE_JOB_SCOPE=l_ref_token_ds_ln3 执行同一条 --auto 命令，每进程 8 个 DataLoader worker。默认 NCCL 进程组超时 30 分钟（1800 秒），取批超时 600 秒，启用异步错误处理、监控及 Flight Recorder，超时转储按节点和 rank 写入仓库 logs/。从零训练，全局 batch 256。
+4. 保存与评估 / Checkpoints and evaluation。每 10K 保存（save_ckpt_interval: 10000）。300K、500K 均用 CFG 融合参考速度采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。300K 两档 FID 和 IS 必须有效，仅要求 CFG 1.0 FID < 14.29，CFG 1.5 不设阈值，达标后续训自身至 500K，恢复时复核门槛。
+输出目录 / Output: outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3/

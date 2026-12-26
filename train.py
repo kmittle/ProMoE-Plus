@@ -3295,7 +3295,15 @@ def main(**kwargs):
 def _training_dataloader_kwargs(cfg, runtime):
     options = dict(num_workers=cfg.img_num_workers, worker_init_fn=init_training_loader_worker,
                    pin_memory=True)
+    try:
+        timeout = float(os.environ.get("PROMOE_DATALOADER_TIMEOUT_SEC", "0"))
+    except ValueError as exc:
+        raise ValueError("PROMOE_DATALOADER_TIMEOUT_SEC must be finite and nonnegative") from exc
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("PROMOE_DATALOADER_TIMEOUT_SEC must be finite and nonnegative")
     if cfg.img_num_workers > 0:
+        if timeout > 0:
+            options["timeout"] = timeout
         options.update(persistent_workers=True, prefetch_factor=cfg.prefetch_factor)
         if runtime.launcher == "torchrun":
             options["multiprocessing_context"] = "spawn"

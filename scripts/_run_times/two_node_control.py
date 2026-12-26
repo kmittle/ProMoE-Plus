@@ -1,7 +1,8 @@
-"""Two-host XL pipeline. Shell owns experiment decisions, this module owns execution."""
+"""Two-host L/XL pipeline. Shell owns experiment decisions, this module owns execution."""
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -419,12 +420,31 @@ def launcher_command(rank, master, port, entrypoint, *args):
             "--rdzv-backend=static", "--max-restarts=0", entrypoint, *map(str, args)]
 
 
+TWO_NODE_DEFAULTS = {
+    "PROMOE_DIST_TIMEOUT_SEC": "1800",
+    "PROMOE_DATALOADER_TIMEOUT_SEC": "600",
+    "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+    "TORCH_NCCL_DUMP_ON_TIMEOUT": "1",
+    "TORCH_NCCL_TRACE_BUFFER_SIZE": "10000",
+    "TORCH_NCCL_ENABLE_MONITORING": "1",
+    "NCCL_DEBUG": "WARN",
+}
+
+
 def launcher_env(env, rank, gpus):
     result = dict(env, PROMOE_LAUNCHER="torchrun", PROMOE_NNODES="2",
                   NODE_RANK=str(rank), CUDA_VISIBLE_DEVICES=gpus)
     threads = str(max(1, min(4, (os.cpu_count() or 1) // 4)))
     result.setdefault("OMP_NUM_THREADS", result.get("MKL_NUM_THREADS", threads))
     result.setdefault("MKL_NUM_THREADS", result["OMP_NUM_THREADS"])
+    for name, value in TWO_NODE_DEFAULTS.items():
+        result.setdefault(name, value)
+    logs = Path(env.get("REPO_ROOT", Path(__file__).resolve().parents[2])).resolve() / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    # Use a filesystem-safe prefix even when a manual session ID contains slashes.
+    run = env.get("CONFIG", "") + "\0" + env.get("PROMOE_SESSION_ID", "")
+    key = hashlib.sha256(run.encode()).hexdigest()[:16]
+    result.setdefault("TORCH_FR_DUMP_TEMP_FILE", str(logs / f"nccl_fr_{key}_node{rank}_rank_"))
     return result
 
 
@@ -529,10 +549,20 @@ class Pipeline:
                         PROMOE_SESSION_ID=link.session)
         identity = {k: self.metadata[k] for k in
                     ("config_sha256", "yaml_gpu_count", "resume", "pin_resume", "gate", "git_head")}
+        # Compare effective numeric settings before either host claims its GPUs.
+        settings = TWO_NODE_DEFAULTS | self.env
+        dist_timeout = int(settings["PROMOE_DIST_TIMEOUT_SEC"])
+        bucket_cap = int(settings.get("PROMOE_DDP_BUCKET_CAP_MB", "100"))
+        loader_timeout = float(settings["PROMOE_DATALOADER_TIMEOUT_SEC"])
+        if dist_timeout <= 0 or bucket_cap <= 0:
+            raise ValueError("PROMOE_DIST_TIMEOUT_SEC and PROMOE_DDP_BUCKET_CAP_MB must be positive")
+        if not math.isfinite(loader_timeout) or loader_timeout < 0:
+            raise ValueError("PROMOE_DATALOADER_TIMEOUT_SEC must be finite and nonnegative")
         identity.update(experiment_key=key, comm_hook=self.env.get("PROMOE_DDP_COMM_HOOK", "").strip().lower() or "none",
+                        dist_timeout=dist_timeout, ddp_bucket_cap_mb=bucket_cap, dataloader_timeout=loader_timeout,
                         run_id_value=self.env.get("PROMOE_RUN_ID", "").strip())
         if link.exchange("VERIFY", identity) != identity:
-            raise Aborted("experiment/config/resume/run ID mismatch")
+            raise Aborted("experiment/config/resume/run ID mismatch or inconsistent DDP or timeout settings")
         if rank == 0:
             bucket = os.path.realpath(self.metadata["output_base"])
             name = hashlib.sha256(bucket.encode()).hexdigest() + ".lock"

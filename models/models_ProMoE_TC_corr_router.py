@@ -26,6 +26,11 @@ cosines still enter actual routing, and the DiT backbone adaLN still receives
 the real conditioning ``c = t + y``.
 Each input is projected to ``hidden_dim``, the projections are summed, then
 SiLU and a linear map to the expert scores; that output layer starts at zero.
+Optional affine-free ``input_norm`` normalizes learned embeddings, current
+tokens and the sinusoidal ``delta_sigma`` input, leaving cosines and
+``log_gap`` intact. Before SiLU, ``hidden_norm`` learns a scale and, for
+LayerNorm, a bias. After SiLU, ``post_act_norm`` is affine-free.
+Each independently accepts ``none`` (default), ``layernorm``, or ``rmsnorm``.
 Optional ``delta_bound`` applies scaled tanh before ``delta_zero_mean`` subtracts
 the token's mean correction. Centering can increase the final absolute value
 relative to the tanh bound. These four mechanisms are off by default.
@@ -257,6 +262,8 @@ class _ReferenceStepPlan:
 
 
 CORR_ROUTER_CONFIG_KEYS = ("hidden_dim", "skip_intervals", "no_reference_prob")
+CORRECTOR_NORM_KEYS = ("input_norm", "hidden_norm", "post_act_norm")
+CORRECTOR_NORMS = ("none", "layernorm", "rmsnorm")
 CURRENT_REFERENCE_MODES = ("current", "current_history", "current_refined")
 GATE_SCORE_SOURCES = ("corrected", "base", "decoupled")
 REFERENCE_TIME_MODES = ("sigma_ref", "log_gap", "delta_sigma")
@@ -396,6 +403,38 @@ def _zero_grad_scalar(tensor):
     return tensor.unsqueeze(0)[:0].sum()
 
 
+def _validate_corrector_norm(name, mode):
+    if not isinstance(mode, str) or mode not in CORRECTOR_NORMS:
+        raise ValueError(f"corr_router_config.{name} must be one of {CORRECTOR_NORMS}")
+    return mode
+
+
+def _corrector_norm(x, mode):
+    """Normalize the last feature dimension without affine parameters."""
+    if mode == "none":
+        return x
+    if mode == "layernorm":
+        return F.layer_norm(x, (x.shape[-1],), eps=1e-6)
+    if getattr(F, "rms_norm", None) is not None:
+        return F.rms_norm(x, (x.shape[-1],), eps=1e-6)
+    # Older PyTorch lacks F.rms_norm. Accumulate half-precision squares in float.
+    values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    return (values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+
+class _FallbackRMSNorm(nn.Module):
+    """Keep the same hidden_norm.weight checkpoint key on older PyTorch."""
+    def __init__(self, width):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width))
+
+    def reset_parameters(self):
+        nn.init.ones_(self.weight)
+
+    def forward(self, x):
+        return _corrector_norm(x, "rmsnorm") * self.weight
+
+
 def parse_corr_router_config(corr_router_config):
     """Validate required settings, reference construction and input ablations."""
     if corr_router_config is None:
@@ -412,12 +451,13 @@ def parse_corr_router_config(corr_router_config):
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
         "reference_velocity_use_corrector", "previous_state_null_class",
         "gate_score_source", "gate_delta_bound", "reference_time_mode",
-        "detach_inputs",
+        "detach_inputs", *CORRECTOR_NORM_KEYS,
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
         raise ValueError(f"corr_router_config: missing keys {missing}, unknown keys {unknown}")
 
+    norms = {name: _validate_corrector_norm(name, config.get(name, "none")) for name in CORRECTOR_NORM_KEYS}
     hidden_dim = _require_int(config["hidden_dim"], "hidden_dim")
     if hidden_dim < 1:
         raise ValueError("corr_router_config.hidden_dim must be >= 1")
@@ -522,6 +562,7 @@ def parse_corr_router_config(corr_router_config):
         "gate_score_source": gate_score_source,
         "gate_delta_bound": gate_delta_bound,
         "reference_time_mode": reference_time_mode,
+        **norms,
         **flags,
     }
 
@@ -544,8 +585,12 @@ class RoutingCorrector(nn.Module):
                  use_condition_input=True, use_reference_sigma_input=True,
                  delta_bound=None, delta_zero_mean=False, use_token_input=False,
                  reference_time_mode="sigma_ref",
-                 use_gate_head=False, gate_delta_bound=None):
+                 use_gate_head=False, gate_delta_bound=None,
+                 input_norm="none", hidden_norm="none", post_act_norm="none"):
         super().__init__()
+        self.input_norm = _validate_corrector_norm("input_norm", input_norm)
+        _validate_corrector_norm("hidden_norm", hidden_norm)
+        self.post_act_norm = _validate_corrector_norm("post_act_norm", post_act_norm)
         if reference_time_mode not in REFERENCE_TIME_MODES:
             raise ValueError(f"unknown corr_router reference time mode {reference_time_mode!r}")
         if not isinstance(use_condition_input, bool):
@@ -579,6 +624,14 @@ class RoutingCorrector(nn.Module):
         self.out = nn.Linear(hidden_dim, num_routed_experts)
         self.gate_out = nn.Linear(hidden_dim, num_routed_experts) if use_gate_head else None
         self.token_proj = nn.Linear(hidden_size, hidden_dim, bias=False) if use_token_input else None
+        self.hidden_norm = None
+        if hidden_norm == "layernorm":
+            self.hidden_norm = nn.LayerNorm(hidden_dim, eps=1e-6, elementwise_affine=True)
+        elif hidden_norm == "rmsnorm":
+            if getattr(nn, "RMSNorm", None) is not None and getattr(F, "rms_norm", None) is not None:
+                self.hidden_norm = nn.RMSNorm(hidden_dim, eps=1e-6, elementwise_affine=True)
+            else:
+                self.hidden_norm = _FallbackRMSNorm(hidden_dim)
 
     @torch.no_grad()
     def reset_parameters(self, generator):
@@ -598,14 +651,25 @@ class RoutingCorrector(nn.Module):
         if self.gate_out is not None:
             self.gate_out.weight.zero_()
             self.gate_out.bias.zero_()
+        if self.hidden_norm is not None:
+            self.hidden_norm.reset_parameters()
 
     def sample_hidden(self, condition, reference_sigma_embed):
         """The per-sample part of the hidden layer, (N, hidden_dim)."""
         if not self.use_condition_input:
             condition = torch.zeros_like(condition)
+        else:
+            condition = _corrector_norm(condition, self.input_norm)
         if not self.use_reference_sigma_input:
             reference_sigma_embed = torch.zeros_like(reference_sigma_embed)
+        elif self.reference_time_mode == "sigma_ref":
+            reference_sigma_embed = _corrector_norm(reference_sigma_embed, self.input_norm)
         return self.condition_proj(condition) + self.reference_sigma_proj(reference_sigma_embed)
+
+    def _activate(self, hidden):
+        if self.hidden_norm is not None:
+            hidden = self.hidden_norm(hidden)
+        return _corrector_norm(F.silu(hidden), self.post_act_norm)
 
     def forward(self, reference_embed, scores, sample_hidden, hidden_tokens=None, *,
                 return_gate=False, tokens_per_image=None):
@@ -618,22 +682,24 @@ class RoutingCorrector(nn.Module):
             reference_embed = torch.zeros_like(reference_embed)
         if not self.use_score_input:
             scores = torch.zeros_like(scores)
+        # _corr_context prepares the shared reference once, before any BF16 cast.
         ref_out = self.reference_proj(reference_embed)
         score_out = self.score_proj(scores)
         token_out = None
         if self.token_proj is not None:
             if hidden_tokens is None:
                 raise ValueError("use_token_input requires hidden_tokens")
-            token_out = self.token_proj(hidden_tokens)
+            token_out = self.token_proj(_corrector_norm(hidden_tokens, self.input_norm))
         if tokens_per_image is None:
             hidden = ref_out + score_out + sample_hidden
-            act = F.silu(hidden if token_out is None else hidden + token_out)
+            act = self._activate(hidden if token_out is None else hidden + token_out)
         else:
             width = ref_out.shape[-1]
             expanded_shape = (-1, tokens_per_image, width)
             other = (score_out, sample_hidden) if token_out is None else (score_out, sample_hidden, token_out)
             if (
-                ref_out.ndim == 2 and ref_out.is_contiguous()
+                self.hidden_norm is None and self.post_act_norm == "none"
+                and ref_out.ndim == 2 and ref_out.is_contiguous()
                 and tokens_per_image > 0
                 and sample_hidden.shape == (ref_out.shape[0] // tokens_per_image, width)
                 and score_out.shape == ref_out.shape
@@ -644,7 +710,7 @@ class RoutingCorrector(nn.Module):
                 act = fused_corrector_silu(ref_out, score_out, sample_hidden, token_out, tokens_per_image)
             else:
                 hidden = ((ref_out + score_out).reshape(expanded_shape) + sample_hidden[:, None, :]).reshape(-1, width)
-                act = F.silu(hidden if token_out is None else hidden + token_out)
+                act = self._activate(hidden if token_out is None else hidden + token_out)
         if self.delta_bound is None and not self.delta_zero_mean:
             delta = self.out(act)
         else:
@@ -716,7 +782,8 @@ class CorrRouterBlockMixin:
                          *, use_condition_input=True, use_reference_sigma_input=True,
                          delta_bound=None, delta_zero_mean=False, use_token_input=False,
                          gate_score_source="corrected", gate_delta_bound=None,
-                         reference_time_mode="sigma_ref", detach_inputs=True):
+                         reference_time_mode="sigma_ref", detach_inputs=True,
+                         input_norm="none", hidden_norm="none", post_act_norm="none"):
         if self.router_weight_mode != "identity":
             raise ValueError("corr_router needs router_weight_mode: identity (the gate is the corrected score)")
         if self.phase_metric is not None:
@@ -745,6 +812,7 @@ class CorrRouterBlockMixin:
                 use_reference_sigma_input=use_reference_sigma_input,
                 delta_bound=delta_bound, delta_zero_mean=delta_zero_mean, use_token_input=use_token_input,
                 reference_time_mode=reference_time_mode,
+                input_norm=input_norm, hidden_norm=hidden_norm, post_act_norm=post_act_norm,
                 use_gate_head=(gate_score_source == "decoupled"),
                 gate_delta_bound=gate_delta_bound,
             )
@@ -1173,6 +1241,8 @@ class DiT(nn.Module):
                 gate_delta_bound=settings["gate_delta_bound"],
                 reference_time_mode=settings["reference_time_mode"],
                 detach_inputs=settings["detach_inputs"],
+                input_norm=settings["input_norm"], hidden_norm=settings["hidden_norm"],
+                post_act_norm=settings["post_act_norm"],
             )
         self.skip_intervals = settings["skip_intervals"]
         self.no_reference_prob = settings["no_reference_prob"]
@@ -1186,6 +1256,9 @@ class DiT(nn.Module):
         self.gate_delta_bound = settings["gate_delta_bound"]
         self.reference_time_mode = settings["reference_time_mode"]
         self.detach_inputs = settings["detach_inputs"]
+        self.use_reference_embedding = settings["use_reference_embedding"]
+        self.use_reference_sigma_input = settings["use_reference_sigma_input"]
+        self.input_norm = settings["input_norm"]
         # [reference images, prototype-routed images, summed sigma_ref - sigma
         # of the reference images] of the latest training step, for train.py.
         self.last_corr_reference = None
@@ -1286,6 +1359,8 @@ class DiT(nn.Module):
             patch_grid = patch_ref.transpose(1, 2).reshape(batch, hidden_size, grid_h, grid_w)
             dw_out = self.corr_ref_dwconv(patch_grid).flatten(2).transpose(1, 2)
             reference_embed = patch_ref + dw_out + self.pos_embed
+        if self.use_reference_embedding:
+            reference_embed = _corrector_norm(reference_embed, self.input_norm)
         if self.reference_time_mode == "sigma_ref":
             # Keep the original expression unchanged for the default mode.
             reference_sigma_embed = self.t_embedder(reference_sigma * NUM_TRAIN_TIMESTEPS)
@@ -1304,7 +1379,11 @@ class DiT(nn.Module):
             if self.reference_time_mode == "delta_sigma":
                 reference_sigma_embed = TimestepEmbedder.timestep_embedding(
                     delta_sigma * NUM_TRAIN_TIMESTEPS, dim=c.shape[-1]
-                ).to(dtype=c.dtype).detach()
+                ).detach()
+                # Normalize the batch once, before casting and sharing it across blocks.
+                if self.use_reference_sigma_input and self.input_norm != "none":
+                    reference_sigma_embed = _corrector_norm(reference_sigma_embed, self.input_norm)
+                reference_sigma_embed = reference_sigma_embed.to(dtype=c.dtype)
             else:
                 u = torch.log1p(delta_sigma * NUM_TRAIN_TIMESTEPS)
                 positional = TimestepEmbedder.timestep_embedding(u * 4.0, dim=64, max_period=100)
