@@ -27,8 +27,10 @@ the real conditioning ``c = t + y``.
 Each input is projected to ``hidden_dim``, the projections are summed, then
 SiLU and a linear map to the expert scores; that output layer starts at zero.
 Optional affine-free ``input_norm`` normalizes learned embeddings, current
-tokens and the sinusoidal ``delta_sigma`` input, leaving cosines and
-``log_gap`` intact. Before SiLU, ``hidden_norm`` learns a scale and, for
+tokens, the sinusoidal ``delta_sigma`` input and each token's vector of
+expert cosines. Only the corrector's score projection uses normalized
+cosines. The ``log_gap`` input stays unchanged.
+Before SiLU, ``hidden_norm`` learns a scale and, for
 LayerNorm, a bias. After SiLU, ``post_act_norm`` is affine-free.
 Each independently accepts ``none`` (default), ``layernorm``, or ``rmsnorm``.
 Optional ``delta_bound`` applies scaled tanh before ``delta_zero_mean`` subtracts
@@ -682,6 +684,8 @@ class RoutingCorrector(nn.Module):
             reference_embed = torch.zeros_like(reference_embed)
         if not self.use_score_input:
             scores = torch.zeros_like(scores)
+        else:
+            scores = _corrector_norm(scores, self.input_norm)
         # _corr_context prepares the shared reference once, before any BF16 cast.
         ref_out = self.reference_proj(reference_embed)
         score_out = self.score_proj(scores)

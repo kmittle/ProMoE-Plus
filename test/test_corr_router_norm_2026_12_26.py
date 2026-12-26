@@ -155,7 +155,7 @@ class CorrectorNormTests(unittest.TestCase):
                     expected_sample = m.condition_proj(reference_norm(cond, mode)) + m.reference_sigma_proj(
                         reference_norm(time, mode) if time_mode == "sigma_ref" else time
                     )
-                    summed = (m.reference_proj(ref) + m.score_proj(score)
+                    summed = (m.reference_proj(ref) + m.score_proj(reference_norm(score, mode))
                               + expected_sample.repeat_interleave(3, 0) + m.token_proj(reference_norm(token, mode)))
                     with torch.no_grad():
                         m.hidden_norm.weight.uniform_(0.6, 1.4)
