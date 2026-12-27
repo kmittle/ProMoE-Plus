@@ -1,0 +1,10 @@
+实验 / Experiment: XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3
+model_name: ProMoE_TC_XL_clean_route_corr_router  |  config: configs/004_ProMoE_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3.yaml
+基线 / Baseline: 基础 ProMoE-TC XL 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接母版 / Parent: 2026-12-23 XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma。
+
+核心改动 / Core changes
+1. XL 三阶段归一化与 2M 扩展训练 / XL normalization & 2M schedule。相对 12 月 23 日 XL 新增 input_norm、hidden_norm、post_act_norm 三个 layernorm 设置，将 save_ckpt_interval 从 50000 改为 10000，并将总步数扩展至 2M（num_steps: 2000001），评估节点设为 300K、500K、1M、2M。保留真实干净图教师、空类速度正反推和 14 个 MoE 层。
+2. 两处梯度截断 / Gradient paths。默认的矫正器输入 detach 梯度（detach_inputs=true）阻止梯度经参考图嵌入和当前层 token 回传到主干。KL 对齐原路由分数 s 梯度 detach（align_detach_base=true），学生 KL 使用 stop_grad(s) + δ，矫正量 δ 保留梯度。KL 权重 0.0005，温度 0.07。实际 Top-1 选择和门控使用 s + δ。
+3. 三阶段归一化 / Three-stage LayerNorm。参考图嵌入、当前层 token 和相对步距编码（delta_sigma）各自在投影前做无仿射 LayerNorm。各路投影相加后，SiLU 前的 LayerNorm 使用可学习缩放和偏置，SiLU 后使用无仿射 LayerNorm。矫正器不接收原路由分数或当前条件，主干保持 qk_norm: false。
+4. 双机训练与评估 / Two-node protocol。两台机器各执行一次 PROMOE_JOB_SCOPE=xl_ref_token_ds_ln3 的 --auto 命令，双机 2×4 共 8 卡，每进程 8 个 DataLoader worker，默认 NCCL 进程组超时 30 分钟。从零训练至 2M 步，全局 batch 256，每 10K 保存。在 300K、500K、1M、2M 步均用 CFG 融合参考速度采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。300K 双档 FID、IS 有效后依次从自身检查点续训至 500K、1M 和 2M，不设 300K FID 阈值。
+输出目录 / Output: outputs/ProMoE_TC_XL_clean_route_corr_router/004_ProMoE_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3/

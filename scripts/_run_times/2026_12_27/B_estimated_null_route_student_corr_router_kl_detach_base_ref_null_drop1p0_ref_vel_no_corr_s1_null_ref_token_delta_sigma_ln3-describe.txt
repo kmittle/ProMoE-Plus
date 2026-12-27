@@ -1,0 +1,10 @@
+实验 / Experiment: B_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3.yaml
+基线 / Baseline: 基础 ProMoE-TC B 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接母版 / Parent: 2026-12-26 P3 B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3。
+
+核心改动 / Core changes
+1. 师生共享空类估计图 / Shared null-class estimate。仅将 teacher_input 改为 estimated_null。教师使用学生端点掩码之前的空类 S2 估计图，在 t=0 以真实类别进行无矫正路由。学生保留 t=1000 零参考，教师和参考生成均在 no_grad 下运行。
+2. 两处梯度截断 / Gradient paths。默认的矫正器输入 detach 梯度（detach_inputs=true）阻止梯度经参考图嵌入和当前层 token 回传到主干。KL 对齐原路由分数 s 梯度 detach（align_detach_base=true），学生 KL 使用 stop_grad(s) + δ，矫正量 δ 保留梯度。KL 权重 0.0005，温度 0.07。实际 Top-1 选择和门控使用 s + δ。
+3. 三阶段归一化 / Three-stage LayerNorm。参考图嵌入、当前层 token 和相对步距编码（delta_sigma）各自在投影前做无仿射 LayerNorm。各路投影相加后，SiLU 前的 LayerNorm 使用可学习缩放和偏置，SiLU 后使用无仿射 LayerNorm。矫正器不接收原路由分数或当前条件，主干保持 qk_norm: false。
+4. 训练与评估 / Protocol。单机 4 卡从零训练，全局 batch 256，seed 0，学习率 0.0001，每 10K 保存（save_ckpt_interval: 10000）。300K 时用 CFG 融合参考速度采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。两档 FID、IS 均有效且对应 FID 分别严格低于 30.86 和 9.73 时，从自身检查点续训至 500K 并复评。恢复时复核门槛。
+输出目录 / Output: outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_estimated_null_route_student_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3/

@@ -10,4 +10,4 @@ if [[ $# -eq 0 && "${PROMOE_NNODES:-}" != 2 ]]; then
 fi
 export PROMOE_TWO_NODE_MODE=1 PROMOE_NNODES=2
 export PROMOE_WRAPPER_PATH="${HERE}/$(basename "${BASH_SOURCE[0]}")"
-exec bash "${REPO_ROOT}/scripts/corr_router/run_L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_score_delta_sigma_ln3_train_sample_eval.sh" "$@"
+exec bash "${REPO_ROOT}/scripts/corr_router/run_XL_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_train_sample_eval.sh" "$@"

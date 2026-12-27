@@ -1,16 +1,15 @@
-# L 2x4 adds raw routing scores to the 2026-12-26 reference + delta_sigma control.
-# Apply affine-free LayerNorm separately to the reference, the 12 expert scores per token and the gap encoding.
-# LayerNorm uses learned scale and bias before SiLU and no affine parameters after SiLU. Save every 10K.
-# Fresh training: 300K -> CFG 1.0/1.5 eval -> 300K CFG 1.0 FID gate (<14.29) -> own-checkpoint resume to 500K -> eval.
-# CFG 1.5 is evaluated for completeness but not threshold-gated due to CFG 1.5 saturation on strong L models.
-model_name: ProMoE_TC_L_clean_route_corr_router
-gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]  # placeholder: the wrapper claims idle GPUs at launch
+# B 1x4, reference + current token + delta_sigma with KL alignment on s + delta (align_detach_base: false) and detached corrector inputs.
+# Affine-free LayerNorm on each active input (including delta_sigma) and after SiLU.
+# The pre-SiLU LayerNorm learns scale and bias, initialized to 1 and 0. Save every 10K.
+# Fresh 300K -> dual-CFG FID gate (<30.86 / <9.73) -> own-run 500K -> eval.
+model_name: ProMoE_TC_B_clean_route_corr_router
+gpu_ids: [0, 1, 2, 3]  # placeholder: the wrapper claims idle GPUs at launch
 image_size: 256
 total_train_batch_size: 256
 lr: 0.0001
 weight_decay: 0
 global_seed: 0
-img_num_workers: 8
+img_num_workers: 16
 prefetch_factor: 2
 use_pre_latents: true
 use_encoded_latents: true
@@ -19,7 +18,7 @@ resume_checkpoint: true
 log_interval: 10
 num_steps: 500001
 save_ckpt_interval: 10000
-DiT_L_config:
+DiT_B_config:
   qk_norm: false
   clean_route_config:
     contrastive_source: student
@@ -29,7 +28,7 @@ DiT_L_config:
     align_warmup_steps: 0
     align_temperature: 0.07
     teacher_input: clean
-    align_detach_base: true
+    align_detach_base: false
     align_detach_correction: false
   corr_router_config:
     hidden_dim: 256
@@ -47,17 +46,17 @@ DiT_L_config:
     previous_state_null_class: true
     reference_velocity_use_corrector: false
     use_reference_embedding: true
-    use_score_input: true
+    use_score_input: false
     use_condition_input: false
-    use_token_input: false
+    use_token_input: true
     reference_time_mode: delta_sigma
     input_norm: layernorm
     hidden_norm: layernorm
     post_act_norm: layernorm
   MoE_config:
     num_routed_experts: 12
-    moe_intermediate_size: 2048
-    shared_expert_intermediate_size: 2048
+    moe_intermediate_size: 1536
+    shared_expert_intermediate_size: 1536
     load_balance_loss_coef: 0
     norm_topk_prob: false
     seq_aux: false
