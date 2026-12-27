@@ -78,6 +78,7 @@ Do not use `git mv`, because it updates the Git index. Use `apply_patch` to add 
 
 Update every internal reference with `apply_patch`:
 
+- For fresh training in a new `_vN` bucket, set and verify top-level `save_ckpt_interval: 10000`. Preserve the evaluation schedule and leave same-run resumes unchanged.
 - semantic script `CONFIG=` to the `_vN.yaml` path;
 - semantic script `LOG=` to an aligned `_vN` log name under `${REPO_ROOT}/logs/`, retaining the parent-directory creation;
 - each run-time wrapper `exec bash` target to the `_vN` semantic script.

@@ -174,6 +174,12 @@ same-scale December 19 `ref_token_delta_sigma` control (KL weight 0.0005).
 
 ### Evaluation and resume rules
 
+For every new training run, set top-level `save_ckpt_interval: 10000` in
+the YAML, including fresh copies of older configs and new `_vN` runs.
+This keeps checkpoints every 10K steps for analysis and recovery. Preserve
+existing YAMLs on same-run resumes. Keep sampling, evaluation and FID gates
+on their own schedules.
+
 Fresh B/L runs use four GPUs and new XL runs default to eight. Preserve
 the declared GPU count on resume and the documented exceptions for older
 batches. Use `global_seed: 0`, `total_train_batch_size: 256`, `lr: 0.0001`

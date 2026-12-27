@@ -1,3 +1,7 @@
+| 可停止实验 | 当前进度 | 建议操作 | 可停止原因 |
+|---|---|---|---|
+| L_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_delta_sigma_ln3 | 训练中 143.3K / 500K（双机 2×4 共 8 卡） | 立即停止（释放 2 台 4 卡机，共 8 卡） | 已确定消融仅在 B 尺度开展（B 同配置已在 300K 采样）；该无 token 组 2K 至 143.3K 已出现 6 次 grad>1.0 尖峰（最高 8.07，142.8K 仍达 2.86），KL=1.14 为 L 主线（0.29）的 3.9 倍、路由一致率低 13.2pp，释放 8 卡可直接启动下方 P1 与 P2 |
+
 | 实验描述 | git分支 | 启动命令 | 输出位置 |
 |---|---|---|---|
 | P1 · B 三阶段 LayerNorm · KL 权重 ×10（0.005），矫正器输入 detach 梯度（detach_inputs=true），KL 对齐原路由分数 s 梯度 detach（align_detach_base=true），300K 双档 FID < 30.86 / < 9.73（单机 4 卡） | repa | bash scripts/_run_times/2026_12_27/B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_align_lam0p005.sh | outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_align_lam0p005/ |

@@ -62,6 +62,7 @@ fixed prefixes/suffixes:
   (its content is regenerated in Step 5)
 
 Then update every **in-file reference** (this is the step that's easy to half-do):
+- For fresh training in a new `_vN` bucket, set and verify top-level `save_ckpt_interval: 10000`. Preserve the evaluation schedule and leave same-run resumes unchanged.
 - semantic script: `CONFIG="configs/..._vN.yaml"` **and** `LOG="log_..._vN_..._train_sample_eval.log"`
 - wrapper: the `exec bash "${REPO_ROOT}/scripts/<fam>/..."` path → the `_vN` script
 - The wrapper's GPU count and the config's `gpu_ids` are **unchanged**. Do **not** call

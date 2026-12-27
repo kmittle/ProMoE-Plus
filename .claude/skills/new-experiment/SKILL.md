@@ -43,6 +43,8 @@ Add a `(ModelClass, config_key)` entry to the **correct** training script's `mod
 
 ### 1C. Config
 Create `configs/004_ProMoE_<size>_<variant>.yaml`. Set `model_name` to the registered key.
+Set and verify top-level `save_ckpt_interval: 10000` for every fresh training YAML,
+including copies. Preserve existing configs on resume and keep evaluation schedules unchanged.
 Add `MoE_config` / `repa_config` nested under the `DiT_<size>_config` key as needed
 (REPA has the two-level `repa_config` gotcha — see CLAUDE.md). For a config-driven ablation,
 add the new flag with a **default that preserves backward compatibility**.

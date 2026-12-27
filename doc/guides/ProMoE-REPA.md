@@ -182,7 +182,7 @@ Node 1 管线日志以 `.node1.log` 结尾。异常时先看两端的日志和�
 
 ```text
 outputs/<model_name>/<config_stem>/
-├── checkpoints/ckpt_step_*.pth          # 每 50K 保存一次权重
+├── checkpoints/ckpt_step_*.pth          # 新实验每 10K 步保存一次，已有实验续训沿用原配置
 ├── training.log                         # 训练 loss、路由诊断、[StepTiming]、MFU
 ├── tensorboard/                         # TensorBoard 事件文件
 └── sample/step<step>/

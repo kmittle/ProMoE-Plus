@@ -16,6 +16,9 @@
 
 ## 2. Hard Rules & Operational Constraints
 
+0. **没有明确开始指令不可动手（No Edits / No Dispatch Without Explicit Go-Ahead）**：
+   - **在讨论方案、实验设计、清单、优先级、排查分析或用户尚未给出明确开始指令前，严禁创建/修改/删除任何仓库文件，也严禁向 Codex 派发实施任务。**
+   - 必须先给出清晰的方案/清单并等待用户明确说“开始 / 动手 / 按这个写 / 交给 codex 实现”等指令后，才可执行写入或派发；只读查询与分析不受此限。
 1. **This machine is for authoring & CPU tests only**:
    - **Never launch real GPU training, sampling, or evaluation jobs** unless explicitly asked. Real runs execute on remote GPU servers.
    - Live experiment dashboard: `https://video-generation-wulanchabu.oss-cn-wulanchabu.aliyuncs.com/yujie/projects/promoe_plus/index.html` (sibling `top3.html`). WebFetch is blocked for this domain; fetch via `curl -sS -L` into scratch space when needed.
@@ -35,6 +38,7 @@
      - **L/XL 300K gate**. The two 2026-12-19 L semantic scripts (`ref_token_only` and `ref_token_delta_sigma`) set `CFG1_300K_FID_GATE_LIMIT="14.29"` before sourcing `_L_corr_router_train_sample_eval.sh`. The shared script validates FID and IS at both CFGs and rechecks **CFG 1.0 FID < 14.29** before any later phase, including on resume. CFG 1.5 has no performance threshold. Legacy L/XL scripts leave the limit unset and continue after both evaluations are valid.
    - **Standard B-scale protocol**: Fresh from step 0, 4 GPUs, `global_seed: 0`, `total_train_batch_size: 256`, `lr: 1e-4`, `img_num_workers: 16`, 250-step sampling, 50K samples per CFG (1.0 & 1.5). Continue to 500K **only if BOTH 300K FIDs are strictly `< 30.86` and `< 9.73`** (equality or worse stops normally; missing/invalid metrics fail; `PROMOE_RESUME=1` rechecks the gate).
 5. **Experiment Scaffolding & Script Conventions**:
+   - Set `save_ckpt_interval: 10000` in all fresh training YAMLs, including copies. Preserve existing configs on resume and keep evaluation schedules unchanged.
    - XL 2×4 on DLC uses the 2026-12-16 XL wrappers with `--peer ROLE` once or `--auto` on both hosts. No arguments retain 1×8. New two-host wrappers require `new_run.sh --nodes 2 --gpus 8` and the L/XL corr_router pipeline. Each node holds four local GPUs via a Bash claim holder or local override. YAML keeps eight IDs. Node 0 handles resume, evaluation and gating. See [NAS leases and manual launch](doc/guides/ProMoE-REPA.md#xl-2x4).
    - Required latent path for all new/rerun YAMLs and shell defaults: `/mnt/data2/yujie/code/Dataset/ImageNet/sd-vae-ft-mse_Latents_256img_npz` (`use_encoded_latents: true`).
    - All new train+sample+eval wrappers must follow `scripts/template.sh`, source `scripts/_python_env.sh` and `scripts/_eval_metric_helpers.sh`, and preserve `PROMOE_GPU_IDS_OVERRIDE`, `PROMOE_RESUME`, and `log_code_version`.

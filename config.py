@@ -213,7 +213,7 @@ cfg.max_grad_norm = 0.5
 
 cfg.param_dtype = torch.bfloat16
 
-cfg.save_ckpt_interval = 1000
+cfg.save_ckpt_interval = 10_000
 cfg.output_dir = "outputs/"
 cfg.log_interval = 10
 
