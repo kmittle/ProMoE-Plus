@@ -1,0 +1,11 @@
+实验 / Experiment: B_clean_route_student_ratio0_resume_500k
+model_name: ProMoE_TC_B_clean_route  |  config: configs/resume_500k/004_ProMoE_B_clean_route_student_ratio0.yaml
+基线 / Baseline: 基础 ProMoE-TC B 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接对照 / Parent: 2026-10-21 B_clean_route_student_ratio0。
+
+核心改动 / Core changes
+1. P2 · 直接 KL 对齐 / Direct routing KL。沿用原模型。真实干净图教师在 t=0、no_grad 下提供路由目标，学生用原始余弦分数对齐，KL 权重 0.0005，温度 0.07。路由对比损失保留在学生侧。无矫正器，无 S1/S2 参考图生成，推理沿用基础 ProMoE-TC。
+2. 原目录续训 / Same-run continuation。默认 PROMOE_RESUME=1，预期从 NAS 上的原 300K 检查点续训至 500K。每阶段按步数选择本次运行最新的非空普通检查点文件，训练时显式指定 resume_checkpoint_step。已训练阶段跳过训练，若缺评估则需该步检查点。单机 4 卡，全局 batch 256，seed 0，学习率 0.0001，每 10K 保存。
+3. 缺失断点回退 / Safe fallback。原目录不存在或为空时，从第 0 步在原目录训练。若原目录非空但没有有效断点，保留全部旧文件，改用同级 _v2 目录。_v2 有断点就续跑，不存在或为空就从零训练，非空且无有效断点则报错。拒绝软链输出目录和超过 500K 的检查点。显式 PROMOE_RESUME=0 仅允许原目录不存在或为空。
+4. 双档评估 / Evaluation。300K 和 500K 均采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。两档 FID 和 IS 都必须有效。为论文取得 500K 结果，300K 不设 FID 门槛。训练和采样均使用所选输出目录对应的配置名。
+输出目录 / Output: outputs/ProMoE_TC_B_clean_route/004_ProMoE_B_clean_route_student_ratio0/
+隔离回退 / Fallback: outputs/ProMoE_TC_B_clean_route/004_ProMoE_B_clean_route_student_ratio0_v2/
