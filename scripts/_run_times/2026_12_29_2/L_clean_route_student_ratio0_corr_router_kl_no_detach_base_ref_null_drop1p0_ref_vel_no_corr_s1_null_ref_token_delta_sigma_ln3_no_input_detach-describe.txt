@@ -1,0 +1,10 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach.yaml
+基线 / Baseline: 基础 ProMoE-TC L 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接对照 / Parent: 2026-12-29 P1 B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach。
+
+核心改动 / Core changes
+1. P1 · L 规模探路 / L-scale pilot。将 12-29 P1 的 B 配置扩展到 L，沿用 12-28 P1 的单机 4 卡 L 骨架。主干由 12 层、宽 768 换为 24 层、宽 1024，路由专家与共享专家的中间维度均由 1536 增至 2048。保持中心权重 align_lam: 0.0005（5e-4），检验放开两条梯度路径后的跨规模表现。
+2. 全无 detach / Gradient paths。相对基础 ProMoE 增加三输入矫正器和真实干净图教师。关闭矫正器输入截断（detach_inputs=false），FM 和 KL 可经矫正量 δ 回传至参考图嵌入层 x_embedder 和当前层 token h 所依赖的前序块。关闭 KL 对原路由分数 s 的梯度截断（align_detach_base=false），保留 align_detach_correction=false。学生 KL 从第 0 步起使用 s + δ，温度 0.07，可经 s 直接更新原型。Top-1 选择和门控也使用 s + δ。S1/S2 空类速度参考与 t=0 教师前向均在 no_grad 下运行，使用原始路由。
+3. 三阶段 LayerNorm / Three-stage LayerNorm。参考图嵌入 e、当前层 token h、相对步距 Δσ 的正余弦编码在各自投影前做无仿射 LayerNorm。投影相加后，SiLU 前使用带可学习缩放和偏置的 LayerNorm，SiLU 后再做无仿射 LayerNorm。矫正器不接收原始分数和当前条件。
+4. 训练与评估 / Protocol。单机 4 卡从零训练，全局 batch 256，seed 0，学习率 0.0001，每 10K 保存检查点。300K 时以 CFG 融合速度生成参考，采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。双档 FID、IS 均须有效，只对 CFG 1.0 设 FID < 14.29 门槛，CFG 1.5 不设阈值。达标后从自身检查点续训至 500K 并复评，恢复时复核 300K 门槛。
+输出目录 / Output: outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach/
