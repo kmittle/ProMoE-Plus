@@ -29,7 +29,9 @@ SiLU and a linear map to the expert scores; that output layer starts at zero.
 Optional affine-free ``input_norm`` normalizes learned embeddings, current
 tokens, the sinusoidal ``delta_sigma`` input and each token's vector of
 expert cosines. Only the corrector's score projection uses normalized
-cosines. The ``log_gap`` input stays unchanged.
+cosines. Set ``normalize_delta_sigma: false`` (default True) to pass the
+raw sinusoidal encoding through while keeping the other input norms.
+This flag leaves ``sigma_ref`` and ``log_gap`` unchanged.
 Before SiLU, ``hidden_norm`` learns a scale and, for
 LayerNorm, a bias. After SiLU, ``post_act_norm`` is affine-free.
 Each independently accepts ``none`` (default), ``layernorm``, or ``rmsnorm``.
@@ -453,7 +455,7 @@ def parse_corr_router_config(corr_router_config):
         "delta_bound", "delta_zero_mean", "use_reference_dwconv", "use_token_input",
         "reference_velocity_use_corrector", "previous_state_null_class",
         "gate_score_source", "gate_delta_bound", "reference_time_mode",
-        "detach_inputs", *CORRECTOR_NORM_KEYS,
+        "detach_inputs", "normalize_delta_sigma", *CORRECTOR_NORM_KEYS,
     }
     unknown = sorted(set(config) - set(CORR_ROUTER_CONFIG_KEYS) - optional)
     if missing or unknown:
@@ -516,7 +518,7 @@ def parse_corr_router_config(corr_router_config):
         ("use_condition_input", True), ("use_reference_sigma_input", True),
         ("delta_zero_mean", False), ("use_reference_dwconv", False), ("use_token_input", False),
         ("reference_velocity_use_corrector", True), ("previous_state_null_class", False),
-        ("detach_inputs", True),
+        ("detach_inputs", True), ("normalize_delta_sigma", True),
     ):
         value = config.get(name, default)
         if not isinstance(value, bool):
@@ -1259,6 +1261,7 @@ class DiT(nn.Module):
         self.gate_score_source = settings["gate_score_source"]
         self.gate_delta_bound = settings["gate_delta_bound"]
         self.reference_time_mode = settings["reference_time_mode"]
+        self.normalize_delta_sigma = settings["normalize_delta_sigma"]
         self.detach_inputs = settings["detach_inputs"]
         self.use_reference_embedding = settings["use_reference_embedding"]
         self.use_reference_sigma_input = settings["use_reference_sigma_input"]
@@ -1385,7 +1388,7 @@ class DiT(nn.Module):
                     delta_sigma * NUM_TRAIN_TIMESTEPS, dim=c.shape[-1]
                 ).detach()
                 # Normalize the batch once, before casting and sharing it across blocks.
-                if self.use_reference_sigma_input and self.input_norm != "none":
+                if self.use_reference_sigma_input and self.input_norm != "none" and self.normalize_delta_sigma:
                     reference_sigma_embed = _corrector_norm(reference_sigma_embed, self.input_norm)
                 reference_sigma_embed = reference_sigma_embed.to(dtype=c.dtype)
             else:

@@ -1,0 +1,150 @@
+"""CPU checks for token-only LayerNorm and the 2026_12_30_2 B ablations."""
+import math
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+from models import models_ProMoE_TC_corr_router as router
+from models.auxiliary_loss import suppress_auxiliary_loss_backward
+from test.test_align_loss_and_no_align_2026_12_21 import load_yaml, make_batch
+from test.test_corr_router_detach_inputs_2026_12_22 import tiny_model, training_step
+from test.test_models_ProMoE_TC_corr_router import captured_inputs
+
+
+PREFIX = (
+    "B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_"
+    "drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma"
+)
+PARENT = f"{PREFIX}_ln3_no_input_detach"
+TOKEN_LN = f"{PREFIX}_token_ln_no_input_detach"
+NO_ALIGN = f"{TOKEN_LN}_no_align"
+
+
+class TokenLayerNormTests(unittest.TestCase):
+    def test_strict_boolean_and_default(self):
+        config = load_yaml(PARENT)["DiT_B_config"]["corr_router_config"]
+        self.assertNotIn("normalize_delta_sigma", config)
+        settings = router.parse_corr_router_config(config)
+        self.assertIs(settings["normalize_delta_sigma"], True)
+        self.assertEqual(settings, router.parse_corr_router_config(dict(config, normalize_delta_sigma=True)))
+        for value in (None, 0, 1, 0.0, "false", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "normalize_delta_sigma"):
+                router.parse_corr_router_config(dict(config, normalize_delta_sigma=value))
+
+    def test_legacy_forward_is_bit_identical(self):
+        # Nonzero output projections make a change to the time features observable.
+        for mode, normalize in (("delta_sigma", True), ("sigma_ref", False), ("log_gap", False)):
+            with self.subTest(mode=mode):
+                options = dict(reference_time_mode=mode)
+                default = tiny_model(PARENT, corr_overrides=options)
+                explicit = tiny_model(PARENT, corr_overrides=dict(options, normalize_delta_sigma=normalize))
+                self.assertIs(default.normalize_delta_sigma, True)
+                self.assertTrue(torch.equal(training_step(default), training_step(explicit)))
+
+    def test_only_reference_and_current_tokens_are_normalized(self):
+        model = tiny_model(TOKEN_LN, perturb=False)
+        self.assertIs(model.normalize_delta_sigma, False)
+        gaps = torch.tensor([0., 1., 5., 20., 50.])
+        width = model.pos_embed.shape[-1]
+        z = torch.randn(len(gaps), 4, 8, 8)
+        cond = torch.randn(len(gaps), width)
+        ref = z, gaps / 1000, gaps > 0, None
+        ctx = model._corr_context(ref, cond, timestep=torch.zeros_like(gaps))
+        expected_ref = F.layer_norm(model.x_embedder(z) + model.pos_embed, (width,), eps=1e-6)
+        self.assertTrue(torch.equal(ctx["reference_embed"], expected_ref))
+        raw = router.TimestepEmbedder.timestep_embedding(gaps, dim=width)
+        time = ctx["reference_sigma_embed"]
+        self.assertTrue(torch.equal(time, raw))
+        torch.testing.assert_close(time.square().mean(-1).sqrt(), torch.full_like(gaps, math.sqrt(0.5)))
+
+        tokens = torch.randn_like(expected_ref.flatten(0, 1))
+        scores = torch.randn(len(tokens), 12)
+        for block in model.moe_blocks():
+            m = block.corrector
+            self.assertIsNone(m.hidden_norm)
+            self.assertEqual(m.post_act_norm, "none")
+            self.assertFalse(any("norm" in name for name, _ in m.named_parameters()))
+            hidden = m.sample_hidden(cond, time)
+            self.assertTrue(torch.equal(hidden, m.reference_sigma_proj(raw)))
+            self.assertTrue(torch.equal(m._activate(hidden), F.silu(hidden)))
+            with captured_inputs(m.token_proj) as projected:
+                delta = m(
+                    ctx["reference_embed"].flatten(0, 1), scores, hidden,
+                    hidden_tokens=tokens, tokens_per_image=expected_ref.shape[1],
+                )
+            self.assertTrue(torch.equal(projected[0], F.layer_norm(tokens, (width,), eps=1e-6)))
+            self.assertEqual(delta.count_nonzero().item(), 0)
+
+    def test_yaml_changes_only_normalization_and_kl_weight(self):
+        expected = load_yaml(PARENT)
+        config = expected["DiT_B_config"]
+        config["corr_router_config"].update(
+            input_norm="layernorm", normalize_delta_sigma=False, hidden_norm="none", post_act_norm="none",
+        )
+        for stem, weight in ((TOKEN_LN, 0.0005), (NO_ALIGN, 0.0)):
+            with self.subTest(stem=stem):
+                actual = load_yaml(stem)
+                config["clean_route_config"]["align_lam"] = weight
+                self.assertEqual(actual, expected)
+                self.assertIsInstance(actual["DiT_B_config"]["clean_route_config"]["align_lam"], float)
+
+    def assert_routing_gradients(self, model):
+        def check(parameter):
+            self.assertIsNotNone(parameter.grad)
+            self.assertTrue(parameter.grad.isfinite().all())
+            self.assertGreater(parameter.grad.abs().max().item(), 0.)
+
+        check(model.x_embedder.proj.weight)
+        check(model.blocks[0].attn.qkv.weight)
+        for index, block in enumerate(model.moe_blocks()):
+            with self.subTest(moe_block=index):
+                check(block.cluster_centers)
+                check(block.corrector.out.weight)
+                check(block.corrector.reference_proj.weight)
+                check(block.corrector.token_proj.weight)
+
+    def test_kl_only_reaches_both_routing_paths(self):
+        # Disable student contrastive loss and backpropagate zero FM through AddAuxiliaryLoss.
+        model = tiny_model(TOKEN_LN, full_depth=True, seed=9, moe_overrides={"routing_contrastive_lam": 0.0})
+        training_step(model, zero_fm=True)
+        for block in model.moe_blocks():
+            self.assertEqual(block.last_contrastive_loss.item(), 0.)
+            self.assertGreater(block.last_align_loss.item(), 0.)
+        self.assert_routing_gradients(model)
+
+    def test_fm_only_and_teacher_diagnostics(self):
+        def fm_step(model):
+            x, t, y, z, noise, sigma = make_batch(seed=43)
+            out = model(
+                x, t, y, clean_route_z=z, clean_route_noise=noise, clean_route_sigma=sigma,
+                corr_router_sigma=sigma, corr_router_generator=torch.Generator().manual_seed(19),
+                training_step=1, record_diagnostics=True,
+            )
+            with suppress_auxiliary_loss_backward():
+                F.mse_loss(model._velocity(out, x), noise - z).backward()
+            return out.detach()
+
+        for stem in (TOKEN_LN, NO_ALIGN):
+            with self.subTest(stem=stem):
+                model = tiny_model(stem, full_depth=True, seed=9)
+                out = fm_step(model)
+                self.assert_routing_gradients(model)
+                for block in model.moe_blocks():
+                    self.assertGreater(block.last_teacher_load.sum().item(), 0)
+                    self.assertGreater(block.last_kl.item(), 0.)
+                    if stem == NO_ALIGN:
+                        self.assertEqual(block.last_align_loss.item(), 0.)
+                    else:
+                        self.assertGreater(block.last_align_loss.item(), 0.)
+
+                # Same forward, but cutting the two inputs removes their FM gradient contributions.
+                control = tiny_model(stem, full_depth=True, seed=9, corr_overrides={"detach_inputs": True})
+                self.assertTrue(torch.equal(out, fm_step(control)))
+                for a, b in ((model.x_embedder.proj, control.x_embedder.proj),
+                             (model.blocks[0].attn.qkv, control.blocks[0].attn.qkv)):
+                    self.assertFalse(torch.equal(a.weight.grad, b.weight.grad))
+
+
+if __name__ == "__main__":
+    unittest.main()
