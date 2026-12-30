@@ -1,0 +1,3 @@
+| 实验描述 | git分支 | 启动命令 | 输出位置 |
+|---|---|---|---|
+| P1 · L token_ln · 仅参考 token 和当前 token 做无仿射 LN，全无 detach，KL 权重 0.0005（5e-4）。相对 2026_12_29_2 P1 去掉 Δσ 和 SiLU 前后的归一化。300K 双档评估有效且 CFG 1.0 FID < 14.29 才续训至 500K 并复评（单机 4 卡） | repa | bash scripts/_run_times/2026_12_31/L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach.sh | outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach/ |

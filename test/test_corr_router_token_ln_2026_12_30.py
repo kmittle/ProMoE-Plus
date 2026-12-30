@@ -1,4 +1,4 @@
-"""CPU checks for token-only LayerNorm and the 2026_12_30_2 B ablations."""
+"""CPU checks for the B and L token-only LayerNorm ablations."""
 import math
 import unittest
 
@@ -19,6 +19,8 @@ PREFIX = (
 PARENT = f"{PREFIX}_ln3_no_input_detach"
 TOKEN_LN = f"{PREFIX}_token_ln_no_input_detach"
 NO_ALIGN = f"{TOKEN_LN}_no_align"
+L_PARENT = PARENT.replace("B_", "L_", 1)
+L_TOKEN_LN = TOKEN_LN.replace("B_", "L_", 1)
 
 
 class TokenLayerNormTests(unittest.TestCase):
@@ -88,6 +90,40 @@ class TokenLayerNormTests(unittest.TestCase):
                 config["clean_route_config"]["align_lam"] = weight
                 self.assertEqual(actual, expected)
                 self.assertIsInstance(actual["DiT_B_config"]["clean_route_config"]["align_lam"], float)
+
+    def test_l_yaml_changes_only_three_normalization_settings(self):
+        expected = load_yaml(L_PARENT)
+        corr = expected["DiT_L_config"]["corr_router_config"]
+        self.assertNotIn("normalize_delta_sigma", corr)
+        self.assertEqual(corr["hidden_norm"], "layernorm")
+        self.assertEqual(corr["post_act_norm"], "layernorm")
+        corr.update(normalize_delta_sigma=False, hidden_norm="none", post_act_norm="none")
+        actual = load_yaml(L_TOKEN_LN)
+        self.assertEqual(actual, expected)
+        self.assertIs(actual["DiT_L_config"]["corr_router_config"]["normalize_delta_sigma"], False)
+
+    def test_l_full_depth_gradients_and_affine_free_norms(self):
+        model = tiny_model(L_TOKEN_LN, full_depth=True, seed=9)
+        self.assertEqual(len(model.blocks), 24)
+        self.assertEqual(len(model.moe_blocks()), 12)
+        self.assertIs(model.normalize_delta_sigma, False)
+        self.assertTrue(training_step(model).isfinite().all())
+        self.assert_routing_gradients(model)
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertIsNotNone(param.grad, name)
+                self.assertTrue(param.grad.isfinite().all(), name)
+        for index, block in enumerate(model.moe_blocks()):
+            with self.subTest(moe_block=index):
+                self.assertEqual(block.align_lam, 0.0005)
+                self.assertGreater(block.last_align_loss.item(), 0.)
+                self.assertIs(block.align_detach_base, False)
+                self.assertIs(block.detach_inputs, False)
+                m = block.corrector
+                self.assertEqual(m.input_norm, "layernorm")
+                self.assertIsNone(m.hidden_norm)
+                self.assertEqual(m.post_act_norm, "none")
+                self.assertFalse(any("norm" in name for name, _ in m.named_parameters()))
 
     def assert_routing_gradients(self, model):
         def check(parameter):
