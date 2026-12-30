@@ -1,0 +1,10 @@
+实验 / Experiment: B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p0025_resume
+model_name: ProMoE_TC_B_clean_route_corr_router  |  config: configs/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p0025.yaml
+基线 / Baseline: 基础 ProMoE-TC B 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接对照 / Parent: 2026-12-29 P1（3-LN 全无 detach，KL 权重 5e-4）。
+原实验 / Original run: scripts/_run_times/2026_12_29_2/B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p0025.sh
+
+核心改动与续跑说明 / Core changes and resume
+1. 原目录续跑 / Resume in place。2026_12_29_2 P3 于 2026-12-30 02:33:36–38 因显卡到期中断，最后日志正常，进度为 103,100 / 500,001 步。预计从 ckpt_step_100000.pth 恢复。申请 GPU 前先确认原输出目录和 checkpoints 均为真实目录，按步数查找不超过 500K 的最新非空、非软链检查点，无有效检查点则退出。以 PROMOE_RESUME=1 和 PROMOE_PIN_RESUME_CHECKPOINT=0 调用原语义脚本，由原流程按阶段选取检查点，沿用原 YAML。
+2. 全无 detach 的 KL 扫描 / KL sweep without either detach。相对 2026-12-29 P1 仅将 align_lam 改为 0.0025（2.5e-3，中心 5e-4 ×5）。保持 detach_inputs: false 和 align_detach_base: false，实际路由和 KL 都使用 s + δ，KL 可直接更新原路由分数 s 和矫正量 δ。三阶段 LayerNorm（input_norm、hidden_norm、post_act_norm）与三输入 {e, h, Δσ} 不变。FM 和 KL 可经 δ 回传到参考图嵌入层 x_embedder 和当前层 h。S1/S2 空类速度参考与真实干净图教师仍在 no_grad 下运行。
+3. 双档评估与门控 / Evaluation & gate。单机 4 卡，全局 batch 256，seed 0，学习率 0.0001，每 10K 保存检查点。300K 时以 corr_reference_velocity: cfg 采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。双档 FID 与 IS 均须有效，且 CFG 1.0 FID < 30.86 和 CFG 1.5 FID < 9.73 同时满足才续训至 500K 并复评。恢复时复核 300K 门槛。
+输出目录 / Output: outputs/ProMoE_TC_B_clean_route_corr_router/004_ProMoE_B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p0025/
