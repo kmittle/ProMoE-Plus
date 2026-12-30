@@ -1,3 +1,8 @@
+| 可停止实验 | 当前进度 | 建议操作 | 可停止原因 |
+|---|---|---|---|
+| B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p00002 | 训练中 248.7K / 500K（单机 4 卡） | 立即停止（释放 4 卡） | 老版 3-LN 调参最小档 2e-5，早期长期欠约束（140K-162K 触发 433/2199 次裁剪），220K-237K mse=0.7675、kl=0.795、s_max=0.272 全组最差且已转向 1-LN 新调参，240K 检查点已存盘 |
+| B_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_ln3_no_input_detach_align_lam0p0001 | 训练中 385.5K / 500K（单机 4 卡） | 立即停止（释放 4 卡） | 老版 3-LN 调参次小档 1e-4，300K 双档已出 17.29 / 6.80（IS 76.97 / 164.60），双档均弱于中心点 5e-4（16.97 / 6.58），无需继续耗卡跑完 500K，380K 检查点已存盘 |
+
 | 实验描述 | git分支 | 启动命令 | 输出位置 |
 |---|---|---|---|
 | P1 · L token_ln · 仅参考 token 和当前 token 做无仿射 LN，全无 detach，KL 权重 0.0005（5e-4）。相对 2026_12_29_2 P1 去掉 Δσ 和 SiLU 前后的归一化。300K 双档评估有效且 CFG 1.0 FID < 14.29 才续训至 500K 并复评（单机 4 卡） | repa | bash scripts/_run_times/2026_12_31/L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach.sh | outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach/ |
