@@ -19,6 +19,10 @@ PREFIX = (
 PARENT = f"{PREFIX}_ln3_no_input_detach"
 TOKEN_LN = f"{PREFIX}_token_ln_no_input_detach"
 NO_ALIGN = f"{TOKEN_LN}_no_align"
+B_KL_SWEEP = (
+    (f"{TOKEN_LN}_align_lam0p00005", 0.00005),
+    (f"{TOKEN_LN}_align_lam0p005", 0.005),
+)
 L_PARENT = PARENT.replace("B_", "L_", 1)
 L_TOKEN_LN = TOKEN_LN.replace("B_", "L_", 1)
 
@@ -90,6 +94,33 @@ class TokenLayerNormTests(unittest.TestCase):
                 config["clean_route_config"]["align_lam"] = weight
                 self.assertEqual(actual, expected)
                 self.assertIsInstance(actual["DiT_B_config"]["clean_route_config"]["align_lam"], float)
+
+    def test_b_kl_sweep_changes_only_float_align_lam(self):
+        parent = load_yaml(TOKEN_LN)
+        base_weight = parent["DiT_B_config"]["clean_route_config"]["align_lam"]
+        self.assertEqual(base_weight, 0.0005)
+        for stem, weight in B_KL_SWEEP:
+            with self.subTest(stem=stem):
+                actual = load_yaml(stem)
+                clean = actual["DiT_B_config"]["clean_route_config"]
+                self.assertIsInstance(clean["align_lam"], float)
+                self.assertEqual(clean["align_lam"], weight)
+                clean["align_lam"] = base_weight
+                self.assertEqual(actual, parent)
+
+    def test_b_kl_sweep_scales_alignment_at_fixed_initialization(self):
+        parent = tiny_model(TOKEN_LN, seed=9)
+        prediction = training_step(parent)
+        for stem, weight in B_KL_SWEEP:
+            with self.subTest(stem=stem):
+                model = tiny_model(stem, seed=9)
+                self.assertTrue(torch.equal(training_step(model), prediction))
+                self.assert_routing_gradients(model)
+                for block, ref in zip(model.moe_blocks(), parent.moe_blocks()):
+                    self.assertEqual(block.align_lam, weight)
+                    self.assertGreater(block.last_kl.item(), 0.)
+                    self.assertTrue(torch.equal(block.last_kl, ref.last_kl))
+                    torch.testing.assert_close(block.last_align_loss, weight * ref.last_kl, atol=0, rtol=1e-6)
 
     def test_l_yaml_changes_only_three_normalization_settings(self):
         expected = load_yaml(L_PARENT)
