@@ -1,0 +1,9 @@
+实验 / Experiment: L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach_align_lam0p00005
+model_name: ProMoE_TC_L_clean_route_corr_router  |  config: configs/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach_align_lam0p00005.yaml
+基线 / Baseline: 基础 ProMoE-TC L 采用条件与无条件分流、可学习原型余弦路由、共享专家和路由对比学习。直接对照 / Parent: 2026_12_31 P1 L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach（L token_ln，全无 detach，KL 权重 5e-4）。
+
+核心改动 / Core changes
+1. P3 · 中间权重 / Intermediate KL weight。相对 2026_12_31 P1 仅将 DiT_L_config.clean_route_config.align_lam 从 0.0005 改为 0.00005（5e-5）。本批次 P2、P3、P4 与父组构成 L 规模 {0, 5e-6, 5e-5, 5e-4} 四点扫描，三个非零权重逐档 ×10。该权重为父组的十分之一、P4 的十倍。与两侧非零权重比较，检验减弱显式对齐后路由与生成质量的变化。
+2. 仅对两个 token 做无仿射 LayerNorm / Token-only LayerNorm。矫正器保持 input_norm: layernorm，参考 token 按 LN(x_embedder(x0_hat) + pos_embed) 计算，当前 token h 在投影前做 LN。保留 Δσ 的原始正余弦编码（normalize_delta_sigma: false），SiLU 前后均不做归一化（hidden_norm: none，post_act_norm: none）。保持全无 detach（detach_inputs=false，align_detach_base=false，align_detach_correction=false）。学生用 s + δ 选择 Top-1 专家并计算门控，从第 0 步以温度 0.07 对齐 t=0 真实干净图教师。保留 FM 和学生路由对比损失。S1/S2 空类速度参考与干净图教师均在 no_grad 下使用原始路由。
+3. 训练与评估 / Training and evaluation。单机 4 卡从零训练，全局 batch 256，seed 0，学习率 0.0001，每 10K 保存检查点（save_ckpt_interval: 10000）。300K 时使用 CFG 融合参考速度（corr_reference_velocity: cfg）采样 250 步，CFG 1.0 和 1.5 各评估 50K 张。双档 FID 和 IS 均有效且 CFG 1.0 FID < 14.29 才从自身检查点续训至 500K 并复评。CFG 1.5 不设阈值，恢复时复核 300K 门槛。
+输出目录 / Output: outputs/ProMoE_TC_L_clean_route_corr_router/004_ProMoE_L_clean_route_student_ratio0_corr_router_kl_no_detach_base_ref_null_drop1p0_ref_vel_no_corr_s1_null_ref_token_delta_sigma_token_ln_no_input_detach_align_lam0p00005/
